@@ -1,6 +1,6 @@
-use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{OnceLock, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use mdns_sd::ServiceEvent;
@@ -14,6 +14,10 @@ use crate::sender::{probe_endpoint_capabilities, shared_runtime};
 
 /// Base ALSA virtual card index so we never collide with physical kernel cards (0..99).
 pub const VIRTUAL_CARD_BASE: i32 = 100;
+
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(350);
+const OFFLINE_FAILURE_THRESHOLD: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub struct VirtualOaatCard {
@@ -34,8 +38,10 @@ pub struct VirtualOaatCard {
     pub channels_max: u8,
     /// True once TCP HelloAck capabilities have been probed at least once.
     pub probed: bool,
-    /// True if online/reachable or configured statically.
+    /// True if online/reachable right now (offline cards stay hidden from Roon while preserving card_id).
     pub online: bool,
+    /// Consecutive failed idle reachability probes.
+    pub consecutive_failures: u8,
 }
 
 impl VirtualOaatCard {
@@ -53,6 +59,8 @@ impl VirtualOaatCard {
 
 pub struct CardRegistry {
     cards: RwLock<Vec<VirtualOaatCard>>,
+    active_streams: Mutex<HashMap<SocketAddr, usize>>,
+    mdns_fullname_to_addr: Mutex<HashMap<String, SocketAddr>>,
     local_ips: HashSet<IpAddr>,
 }
 
@@ -64,19 +72,23 @@ pub fn registry() -> &'static CardRegistry {
         let local_ips = detect_local_ipv4s();
         let reg = CardRegistry {
             cards: RwLock::new(Vec::new()),
+            active_streams: Mutex::new(HashMap::new()),
+            mdns_fullname_to_addr: Mutex::new(HashMap::new()),
             local_ips,
         };
 
-        // 1. Register any statically configured targets immediately
+        // 1. Register any statically configured targets (only marked online if reachable!)
         for t in &rt.driver_config.targets {
             reg.upsert_static(t);
         }
 
-        // 2. Spawn background discovery & capability prober
-        spawn_discovery_threads();
-
         reg
-    })
+    });
+    static THREADS_STARTED: OnceLock<()> = OnceLock::new();
+    THREADS_STARTED.get_or_init(|| {
+        spawn_discovery_threads();
+    });
+    REGISTRY.get().unwrap()
 }
 
 impl CardRegistry {
@@ -165,6 +177,97 @@ impl CardRegistry {
         Some(found)
     }
 
+    pub fn mark_stream_active(&self, addr: SocketAddr) {
+        let mut active = self.active_streams.lock().unwrap();
+        *active.entry(addr).or_insert(0) += 1;
+    }
+
+    pub fn mark_stream_inactive(&self, addr: SocketAddr) {
+        let mut active = self.active_streams.lock().unwrap();
+        if let Some(count) = active.get_mut(&addr) {
+            if *count <= 1 {
+                active.remove(&addr);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn is_stream_active(&self, addr: SocketAddr) -> bool {
+        self.active_streams
+            .lock()
+            .unwrap()
+            .get(&addr)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    pub fn mark_offline_by_fullname(&self, fullname: &str) {
+        if let Some(addr) = self.mdns_fullname_to_addr.lock().unwrap().remove(fullname) {
+            let mut cards = self.cards.write().unwrap();
+            if let Some(c) = cards.iter_mut().find(|c| c.addr == addr) {
+                info!(card_id = %c.card_id, %addr, "OAAT endpoint mDNS goodbye — hiding virtual card");
+                c.online = false;
+                c.consecutive_failures = OFFLINE_FAILURE_THRESHOLD;
+            }
+        }
+    }
+
+    pub fn poll_health_once(&self) {
+        let snapshot: Vec<(SocketAddr, bool, bool)> = {
+            let cards = self.cards.read().unwrap();
+            cards.iter().map(|c| (c.addr, c.online, c.probed)).collect()
+        };
+        let rt = shared_runtime();
+        let ctrl_cfg = rt.controller_config.clone();
+
+        for (addr, was_online, was_probed) in snapshot {
+            if self.is_stream_active(addr) {
+                continue;
+            }
+            if !was_online || !was_probed {
+                let cfg_c = ctrl_cfg.clone();
+                let res = rt.rt.block_on(async move {
+                    tokio::time::timeout(
+                        Duration::from_millis(500),
+                        probe_endpoint_capabilities(&cfg_c, addr),
+                    )
+                    .await
+                });
+                if let Ok(Ok((_id, ep_name, caps))) = res {
+                    self.update_probed_capabilities(addr, &ep_name, &caps);
+                } else {
+                    self.record_probe_failure(addr);
+                }
+            } else if TcpStream::connect_timeout(&addr, HEALTH_PROBE_TIMEOUT).is_ok() {
+                let mut cards = self.cards.write().unwrap();
+                if let Some(c) = cards.iter_mut().find(|c| c.addr == addr) {
+                    c.consecutive_failures = 0;
+                    c.online = true;
+                }
+            } else {
+                self.record_probe_failure(addr);
+            }
+        }
+    }
+
+    fn record_probe_failure(&self, addr: SocketAddr) {
+        let mut cards = self.cards.write().unwrap();
+        if let Some(c) = cards.iter_mut().find(|c| c.addr == addr) {
+            c.consecutive_failures = c.consecutive_failures.saturating_add(1);
+            if c.online && c.consecutive_failures >= OFFLINE_FAILURE_THRESHOLD {
+                info!(
+                    card_id = %c.card_id,
+                    %addr,
+                    failures = c.consecutive_failures,
+                    "OAAT endpoint unreachable — hiding virtual ALSA card until it returns"
+                );
+                c.online = false;
+            }
+        }
+    }
+
     fn upsert_static(&self, t: &TargetEndpointConfig) {
         let mut cards = self.cards.write().unwrap();
         if cards.iter().any(|c| c.addr == t.addr) {
@@ -176,7 +279,8 @@ impl CardRegistry {
         let card_name = truncate_ascii(&format!("{} (OAAT)", t.name.trim()), 31);
         let long_name = truncate_ascii(&format!("{} via OAAT ({})", t.name.trim(), t.addr), 79);
 
-        info!(card_num, %card_id, %card_name, addr = %t.addr, "registered static OAAT target");
+        let reachable = TcpStream::connect_timeout(&t.addr, Duration::from_millis(300)).is_ok();
+        info!(card_num, %card_id, %card_name, addr = %t.addr, reachable, "registered static OAAT target");
         cards.push(VirtualOaatCard {
             card_num,
             card_id,
@@ -188,7 +292,8 @@ impl CardRegistry {
             dsd_max_rate: None,
             channels_max: 2,
             probed: false,
-            online: true,
+            online: reachable,
+            consecutive_failures: 0,
         });
     }
 
@@ -209,7 +314,11 @@ impl CardRegistry {
 
         let mut cards = self.cards.write().unwrap();
         if let Some(existing) = cards.iter_mut().find(|c| c.addr == addr) {
+            if !existing.online {
+                info!(card_id = %existing.card_id, %addr, "OAAT endpoint came back online");
+            }
             existing.online = true;
+            existing.consecutive_failures = 0;
             existing.pcm_max_rate = pcm_max_rate.clamp(44_100, 768_000);
             existing.pcm_max_bits = pcm_max_bits.clamp(16, 32);
             existing.dsd_max_rate = dsd_max_rate;
@@ -252,6 +361,7 @@ impl CardRegistry {
             channels_max: channels_max.clamp(2, 8),
             probed: false,
             online: true,
+            consecutive_failures: 0,
         });
         Some(addr)
     }
@@ -267,6 +377,7 @@ impl CardRegistry {
             card.apply_capabilities(caps);
             card.probed = true;
             card.online = true;
+            card.consecutive_failures = 0;
             if !ep_name.trim().is_empty() {
                 card.card_name = truncate_ascii(&format!("{} (OAAT)", ep_name.trim()), 31);
                 card.long_name =
@@ -301,6 +412,15 @@ fn spawn_discovery_threads() {
         });
     }
 
+    // Background presence monitor: automatically hides offline/powered-off OAAT endpoints
+    std::thread::Builder::new()
+        .name("oaat-health-monitor".into())
+        .spawn(move || loop {
+            std::thread::sleep(HEALTH_POLL_INTERVAL);
+            registry().poll_health_once();
+        })
+        .ok();
+
     if !rt.driver_config.auto_discover {
         return;
     }
@@ -320,55 +440,68 @@ fn spawn_discovery_threads() {
             info!("browsing _oaat._tcp.local. for OAAT endpoints");
 
             while let Ok(ev) = rx.recv() {
-                if let ServiceEvent::ServiceResolved(info) = ev {
-                    let Some(&ipv4) = info.get_addresses_v4().iter().next() else {
-                        continue;
-                    };
-                    let addr = SocketAddr::new(IpAddr::V4(ipv4), info.get_port());
-                    let props = info.get_properties();
-                    let name = props
-                        .get("name")
-                        .map(|p| p.val_str().to_string())
-                        .unwrap_or_else(|| info.get_fullname().to_string());
-                    let ch_max = props
-                        .get("ch")
-                        .and_then(|p| p.val_str().parse::<u8>().ok())
-                        .unwrap_or(2);
-                    let parsed_caps = props
-                        .get("caps")
-                        .and_then(|p| oaat_core::capability::Capabilities::parse(p.val_str()).ok());
-
-                    let pcm_rate = parsed_caps
-                        .as_ref()
-                        .map(|c| c.pcm_max_rate_khz * 1000)
-                        .unwrap_or(768_000);
-                    let pcm_bits = parsed_caps
-                        .as_ref()
-                        .map(|c| c.pcm_max_bits)
-                        .unwrap_or(32);
-                    let dsd_max = parsed_caps.as_ref().and_then(|c| c.dsd_max_multiplier);
-
-                    if let Some(new_addr) = registry().upsert_discovered(
-                        &name,
-                        addr,
-                        pcm_rate,
-                        pcm_bits,
-                        dsd_max,
-                        ch_max,
-                        exclude_local,
-                    ) {
-                        // Also perform a live TCP Hello probe to confirm authoritative capabilities
-                        let rt_c = shared_runtime();
-                        let ctrl_cfg = rt_c.controller_config.clone();
-                        rt_c.rt.spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            if let Ok((_id, ep_name, caps)) =
-                                probe_endpoint_capabilities(&ctrl_cfg, new_addr).await
-                            {
-                                registry().update_probed_capabilities(new_addr, &ep_name, &caps);
-                            }
+                match ev {
+                    ServiceEvent::ServiceResolved(info) => {
+                        let Some(&ipv4) = info.get_addresses_v4().iter().next() else {
+                            continue;
+                        };
+                        let addr = SocketAddr::new(IpAddr::V4(ipv4), info.get_port());
+                        let fullname = info.get_fullname().to_string();
+                        registry()
+                            .mdns_fullname_to_addr
+                            .lock()
+                            .unwrap()
+                            .insert(fullname, addr);
+                        let props = info.get_properties();
+                        let name = props
+                            .get("name")
+                            .map(|p| p.val_str().to_string())
+                            .unwrap_or_else(|| info.get_fullname().to_string());
+                        let ch_max = props
+                            .get("ch")
+                            .and_then(|p| p.val_str().parse::<u8>().ok())
+                            .unwrap_or(2);
+                        let parsed_caps = props.get("caps").and_then(|p| {
+                            oaat_core::capability::Capabilities::parse(p.val_str()).ok()
                         });
+
+                        let pcm_rate = parsed_caps
+                            .as_ref()
+                            .map(|c| c.pcm_max_rate_khz * 1000)
+                            .unwrap_or(768_000);
+                        let pcm_bits = parsed_caps
+                            .as_ref()
+                            .map(|c| c.pcm_max_bits)
+                            .unwrap_or(32);
+                        let dsd_max = parsed_caps.as_ref().and_then(|c| c.dsd_max_multiplier);
+
+                        if let Some(new_addr) = registry().upsert_discovered(
+                            &name,
+                            addr,
+                            pcm_rate,
+                            pcm_bits,
+                            dsd_max,
+                            ch_max,
+                            exclude_local,
+                        ) {
+                            let rt_c = shared_runtime();
+                            let ctrl_cfg = rt_c.controller_config.clone();
+                            rt_c.rt.spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                if let Ok((_id, ep_name, caps)) =
+                                    probe_endpoint_capabilities(&ctrl_cfg, new_addr).await
+                                {
+                                    registry().update_probed_capabilities(
+                                        new_addr, &ep_name, &caps,
+                                    );
+                                }
+                            });
+                        }
                     }
+                    ServiceEvent::ServiceRemoved(_ty, fullname) => {
+                        registry().mark_offline_by_fullname(&fullname);
+                    }
+                    _ => {}
                 }
             }
         })

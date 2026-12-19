@@ -20,7 +20,8 @@ Making this work cleanly with **Roon Server (`RAATServer`)** required solving tw
 
 `oaat-alsa-driver` solves both in a single pure-Rust shared library (`libasound_module_pcm_oaat.so`) with **no kernel module required**:
 - **ALSA `ioplug` PCM engine:** Uses `libasound`'s official external I/O plugin API (`snd_pcm_ioplug_create`) driven by `timerfd` + `CLOCK_MONOTONIC` — sharing the **exact same monotonic clock** as OAAT's `ClockResponder` and packet PTS timestamps (`0.000 ppm` drift between ALSA pacing and the OAAT controller clock).
-- **`RAATServer`-scoped virtual card enumerator:** When preloaded into Roon Server (`LD_PRELOAD`), it activates **only** inside `RAATServer` (checked via `/proc/self/comm`), leaves physical USB/I2S/PCI cards (`0..99`) completely untouched, and dynamically hot-plugs each mDNS-discovered or configured remote OAAT endpoint as a virtual ALSA hardware card (`100+`).
+- **`RAATServer`-scoped virtual card enumerator:** When preloaded into Roon Server (`LD_PRELOAD`), it activates **only** inside `RAATServer` (checked via `/proc/self/comm`), leaves physical USB/I2S/PCI cards (`0..99`) completely untouched, and dynamically hot-plugs each live mDNS-discovered or configured remote OAAT endpoint as a separate virtual ALSA hardware card (`100+`).
+- **Automatic endpoint presence (hide when offline):** Virtual ALSA cards are exposed to Roon **only while their target endpoint is online**. When an OAAT receiver stops (mDNS goodbye) or powers off (two consecutive 5-second idle reachability checks fail), the virtual card is hidden immediately so Roon removes it (`LOST`) until the endpoint returns—never probing while a stream is actively playing.
 - **Dual-mode support:** Also exports standard ALSA external plugin symbols (`_snd_pcm_oaat_open`) so `aplay`, MPD, Squeezelite, CamillaDSP, and other ALSA apps can use `pcm.oaat` directly without `LD_PRELOAD`.
 
 ---

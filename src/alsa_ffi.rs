@@ -459,6 +459,7 @@ fn create_oaat_ioplug_pcm(
 
     let pcm_ptr = ctx.io.pcm;
     if card.card_num >= 0 {
+        registry().mark_stream_active(card.addr);
         open_pcms()
             .lock()
             .unwrap()
@@ -822,7 +823,9 @@ unsafe extern "C" fn ioplug_transfer(
 unsafe extern "C" fn ioplug_close(io: *mut snd_pcm_ioplug_t) -> c_int {
     catch_unwind(|| unsafe {
         let pcm_ptr = (*io).pcm;
-        open_pcms().lock().unwrap().remove(&(pcm_ptr as usize));
+        if let Some(meta) = open_pcms().lock().unwrap().remove(&(pcm_ptr as usize)) {
+            registry().mark_stream_inactive(meta.card.addr);
+        }
 
         let ctx_ptr = (*io).private_data as *mut IoplugContext;
         if !ctx_ptr.is_null() {
@@ -894,6 +897,7 @@ pub unsafe extern "C" fn _snd_pcm_oaat_open(
                 channels_max: 2,
                 probed: true,
                 online: true,
+                consecutive_failures: 0,
             }
         } else {
             // Wait up to 2.5s on cold CLI start for mDNS discovery if no static target was configured

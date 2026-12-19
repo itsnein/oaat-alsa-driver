@@ -1,0 +1,29 @@
+[package]
+name = "oaat-alsa-driver"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/itsnein/oaat-alsa-driver"
+description = "Pure-Rust OAAT (Open Advanced Audio Transport) virtual ALSA host driver for Linux and Roon Server (RAATServer)"
+keywords = ["audio", "alsa", "oaat", "roon", "hifi"]
+categories = ["multimedia::audio", "network-programming"]
+
+[lib]
+name = "asound_module_pcm_oaat"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+oaat-core = { git = "https://github.com/Tune-Audio/oaat.git", tag = "v0.2.9" }
+oaat-controller = { git = "https://github.com/Tune-Audio/oaat.git", tag = "v0.2.9" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+mdns-sd = "0.20"
+hostname = "0.4"
+
+[dev-dependencies]
+oaat-endpoint = { git = "https://github.com/Tune-Audio/oaat.git", tag = "v0.2.9", default-features = false }

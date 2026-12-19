@@ -1,0 +1,12 @@
+# Add to /etc/asound.conf or ~/.asoundrc to expose OAAT to standard ALSA apps
+# (aplay, MPD, Squeezelite, CamillaDSP, etc.) without touching your default output.
+
+pcm.oaat {
+    type oaat
+    # Optional: pin a specific endpoint instead of mDNS auto-discovery
+    # target "192.168.1.50:9740"
+    hint {
+        show on
+        description "OAAT Network Audio Output"
+    }
+}

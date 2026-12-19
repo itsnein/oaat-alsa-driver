@@ -1,0 +1,5 @@
+/target/
+/target_linux/
+*.so
+*.log
+.DS_Store

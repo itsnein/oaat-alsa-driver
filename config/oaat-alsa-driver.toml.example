@@ -1,0 +1,28 @@
+# OAAT Virtual ALSA Host Driver Configuration
+# Copy to /etc/oaat-alsa-driver.toml (or set OAAT_DRIVER_CONFIG=/path/to/file.toml)
+
+# Controller name announced to remote OAAT endpoints
+controller_name = "Linux OAAT Host"
+
+# Automatically discover `_oaat._tcp.local.` endpoints on the LAN via mDNS
+auto_discover = true
+
+# Ignore OAAT endpoints running on this machine's own IPv4 addresses (prevents loopback)
+exclude_local = true
+
+# Lead time (ms) between sending packet 0 and its scheduled PTS on the endpoint (50..2000)
+play_delay_ms = 250
+
+# XOR Forward Error Correction group size:
+#   0     = disabled
+#   2..16 = send 1 parity packet per N data packets (recovers stray UDP drops)
+fec_group_size = 4
+
+# Optional diagnostic log file (comment out to log only to stderr)
+log_file = "/tmp/oaat-alsa-driver.log"
+
+# Optional static/pinned endpoints (useful if mDNS is blocked across VLANs or slow on boot):
+# [[targets]]
+# name = "Living Room DAC"
+# addr = "192.168.1.50:9740"
+# id = "LIVING"

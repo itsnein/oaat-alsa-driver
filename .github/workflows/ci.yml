@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ALSA development libraries
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit & OAAT protocol integration tests
+        run: cargo test
+
+      - name: Build release shared library
+        run: cargo build --release
+
+      - name: Verify exported ALSA & RAAT shim symbols
+        run: |
+          nm -D --defined-only target/release/libasound_module_pcm_oaat.so | grep -q '_snd_pcm_oaat_open'
+          nm -D --defined-only target/release/libasound_module_pcm_oaat.so | grep -q '__snd_pcm_oaat_open_dlsym_pcm_001'
+          nm -D --defined-only target/release/libasound_module_pcm_oaat.so | grep -q 'snd_card_next'
+          nm -D --defined-only target/release/libasound_module_pcm_oaat.so | grep -q 'snd_pcm_open'

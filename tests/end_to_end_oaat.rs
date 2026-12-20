@@ -154,3 +154,115 @@ fn end_to_end_pcm24_and_dsd64_bit_perfect() {
     assert_eq!(got_dsd2, Some(64));
     assert_eq!(got_bytes2, expected_wire_dsd);
 }
+
+#[test]
+fn hw_volume_preserved_and_endpoint_release_aborts_stream() {
+    use oaat_core::message::{EndpointRelease, ReleaseReason, VolumeCapability, VolumeType};
+    use oaat_endpoint::transport::VolumeCommand;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let control_addr: SocketAddr = probe_listener.local_addr().unwrap();
+    drop(probe_listener);
+
+    let (event_tx, mut event_rx) = mpsc::channel::<EndpointEvent>(512);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(32);
+
+    let ep_cfg = EndpointConfig {
+        endpoint_id: "test-oaat-hwvol".into(),
+        endpoint_name: "OAAT HW Volume DAC".into(),
+        control_addr,
+        audio_addr: "127.0.0.1:0".parse().unwrap(),
+        clock_addr: "127.0.0.1:0".parse().unwrap(),
+        capabilities: EndpointCapabilities {
+            pcm_max_rate: 192_000,
+            pcm_max_bits: 32,
+            dsd_max_rate: None,
+            channels_max: 2,
+            formats: vec![AudioFormat::PcmS24le],
+            volume: Some(VolumeCapability {
+                vol_type: VolumeType::Hw,
+                range: [0, 100],
+                step: 1,
+            }),
+            gapless: true,
+            seek: true,
+        },
+        buffer_size_ms: 1000,
+        tls: false,
+        defer_format_accept: true,
+    };
+
+    rt.spawn(async move {
+        let _ = EndpointTransport::run(ep_cfg, event_tx, ctrl_rx).await;
+    });
+
+    let saw_volume_set = Arc::new(AtomicBool::new(false));
+    let saw_vol_bg = saw_volume_set.clone();
+    let ctrl_tx_release = ctrl_tx.clone();
+
+    rt.spawn(async move {
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                EndpointEvent::FormatProposed(fp) => {
+                    let _ = ctrl_tx
+                        .send(Message::FormatAccept(FormatAccept {
+                            stream_id: fp.stream_id,
+                        }))
+                        .await;
+                }
+                EndpointEvent::Volume(VolumeCommand::Set(_)) => {
+                    saw_vol_bg.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+
+    let handle = OaatStreamHandle::spawn(control_addr, "OAAT HW Volume DAC".into());
+    let spec = NegotiatedStreamSpec::from_alsa(SND_PCM_FORMAT_S24_LE, 96_000, 2).unwrap();
+    handle.prepare(spec).expect("prepare should succeed");
+    handle.push_audio(&[0u8; 64]).expect("initial push should succeed");
+    handle.drain_tail();
+
+    assert!(
+        !saw_volume_set.load(Ordering::SeqCst),
+        "must NEVER force VolumeSet(100) on a VolumeType::Hw hardware DAC mixer"
+    );
+    assert!(!handle.is_aborted());
+
+    // Simulate endpoint giving up DAC to a local input (RFC §7.3.1 EndpointRelease)
+    rt.block_on(async {
+        ctrl_tx_release
+            .send(Message::EndpointRelease(EndpointRelease {
+                stream_id: "roon-oaat-1".into(),
+                reason: ReleaseReason::LocalSource,
+            }))
+            .await
+            .unwrap();
+    });
+
+    for _ in 0..40 {
+        let _ = handle.push_audio(&[0u8; 64]);
+        if handle.is_aborted() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        handle.is_aborted(),
+        "EndpointRelease must mark stream handle as aborted so ALSA returns -EIO"
+    );
+    assert!(handle.push_audio(&[0u8; 64]).is_err());
+}

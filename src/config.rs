@@ -15,6 +15,8 @@ pub const DEFAULT_CONFIG_PATHS: &[&str] = &[
 pub struct DriverConfig {
     /// Controller name reported to remote OAAT endpoints.
     pub controller_name: String,
+    /// UDP port bound by the controller's PTP-style ClockResponder (`0` = ephemeral OS-assigned port, default `9742`).
+    pub clock_port: u16,
     /// Automatically discover `_oaat._tcp.local.` endpoints on the LAN via mDNS.
     pub auto_discover: bool,
     /// Exclude endpoints running on this host's own IPv4 addresses (prevents loopback to a local receiver).
@@ -25,6 +27,8 @@ pub struct DriverConfig {
     pub fec_group_size: u8,
     /// Optional log file path for driver diagnostics (can also be overridden via `OAAT_DRIVER_LOG`).
     pub log_file: Option<String>,
+    /// Optional log level filter (e.g. `"info"`, `"debug"`, `"warn"`; overridden by `OAAT_DRIVER_LOG_LEVEL` / `RUST_LOG`).
+    pub log_level: Option<String>,
     /// Optional static/pinned endpoints (registered immediately even before mDNS responses arrive).
     pub targets: Vec<TargetEndpointConfig>,
 }
@@ -48,11 +52,15 @@ impl Default for DriverConfig {
             .unwrap_or_else(|| "Linux".to_string());
         Self {
             controller_name: format!("{host} (OAAT ALSA)"),
+            clock_port: oaat_core::DEFAULT_CLOCK_PORT,
             auto_discover: true,
             exclude_local: true,
             play_delay_ms: 250,
             fec_group_size: 4,
             log_file: std::env::var("OAAT_DRIVER_LOG").ok().filter(|s| !s.is_empty()),
+            log_level: std::env::var("OAAT_DRIVER_LOG_LEVEL")
+                .ok()
+                .filter(|s| !s.is_empty()),
             targets: Vec::new(),
         }
     }
@@ -92,6 +100,11 @@ impl DriverConfig {
             && !env_log.is_empty()
         {
             cfg.log_file = Some(env_log);
+        }
+        if let Ok(env_lvl) = std::env::var("OAAT_DRIVER_LOG_LEVEL")
+            && !env_lvl.is_empty()
+        {
+            cfg.log_level = Some(env_lvl);
         }
         Ok(cfg)
     }

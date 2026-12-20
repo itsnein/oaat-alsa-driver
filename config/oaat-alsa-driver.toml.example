@@ -4,6 +4,9 @@
 # Controller name announced to remote OAAT endpoints
 controller_name = "Linux OAAT Host"
 
+# UDP port bound by the controller's PTP-style ClockResponder (0 = ephemeral OS-assigned port)
+clock_port = 9742
+
 # Automatically discover `_oaat._tcp.local.` endpoints on the LAN via mDNS
 auto_discover = true
 
@@ -20,6 +23,7 @@ fec_group_size = 4
 
 # Optional diagnostic log file (comment out to log only to stderr)
 log_file = "/tmp/oaat-alsa-driver.log"
+log_level = "info"
 
 # Optional static/pinned endpoints (useful if mDNS is blocked across VLANs or slow on boot):
 # [[targets]]

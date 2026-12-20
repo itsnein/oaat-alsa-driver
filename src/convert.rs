@@ -29,6 +29,9 @@ pub struct NegotiatedStreamSpec {
     pub dsd_rate: Option<u16>,
     pub alsa_bytes_per_sample: usize,
     pub wire_bytes_per_sample: usize,
+    /// Number of consecutive ALSA frames needed to emit one complete wire frame
+    /// (`1` for all PCM and `DSD_U32_*`, `2` for `DSD_U16_*`, `4` for `DSD_U8`).
+    pub alsa_frames_per_wire_frame: usize,
 }
 
 impl NegotiatedStreamSpec {
@@ -46,6 +49,7 @@ impl NegotiatedStreamSpec {
                 dsd_rate: None,
                 alsa_bytes_per_sample: 2,
                 wire_bytes_per_sample: 2,
+                alsa_frames_per_wire_frame: 1,
             }),
             // Tune Bridge advertises PcmS24le (3-byte packed), NOT PcmS24le4.
             // Packing S24_LE's low 3 significant bytes into PcmS24le is 100% bit-perfect
@@ -59,6 +63,7 @@ impl NegotiatedStreamSpec {
                 dsd_rate: None,
                 alsa_bytes_per_sample: 4,
                 wire_bytes_per_sample: 3,
+                alsa_frames_per_wire_frame: 1,
             }),
             SND_PCM_FORMAT_S24_3LE => Some(Self {
                 alsa_format,
@@ -69,6 +74,7 @@ impl NegotiatedStreamSpec {
                 dsd_rate: None,
                 alsa_bytes_per_sample: 3,
                 wire_bytes_per_sample: 3,
+                alsa_frames_per_wire_frame: 1,
             }),
             SND_PCM_FORMAT_S32_LE => Some(Self {
                 alsa_format,
@@ -79,6 +85,7 @@ impl NegotiatedStreamSpec {
                 dsd_rate: None,
                 alsa_bytes_per_sample: 4,
                 wire_bytes_per_sample: 4,
+                alsa_frames_per_wire_frame: 1,
             }),
             SND_PCM_FORMAT_FLOAT_LE => Some(Self {
                 alsa_format,
@@ -89,6 +96,7 @@ impl NegotiatedStreamSpec {
                 dsd_rate: None,
                 alsa_bytes_per_sample: 4,
                 wire_bytes_per_sample: 4,
+                alsa_frames_per_wire_frame: 1,
             }),
             SND_PCM_FORMAT_DSD_U32_BE | SND_PCM_FORMAT_DSD_U32_LE => {
                 // ALSA DSD_U32 frame rate is bit_rate / 32 (88200 = DSD64, 176400 = DSD128, etc.)
@@ -102,37 +110,41 @@ impl NegotiatedStreamSpec {
                     dsd_rate: Some(mult),
                     alsa_bytes_per_sample: 4,
                     wire_bytes_per_sample: 4,
+                    alsa_frames_per_wire_frame: 1,
                 })
             }
+            // Repack ALSA DSD_U16_* and DSD_U8 directly into OAAT DsdU32le on the host side:
+            // - Avoids upstream tune-bridge v0.2.9 missing `AudioFormat::DsdU16le` in `AlsaDirectOutput::write_audio`
+            // - Avoids upstream `pack_dsd_u8_to_u32_be` reversing bits (it assumes DSF LSB-first rather than ALSA MSB-first)
+            // - Keeps `wire_sample_rate` and `sample_offset` in exact DSD32 container frames (`bit_rate / 32`).
             SND_PCM_FORMAT_DSD_U16_BE | SND_PCM_FORMAT_DSD_U16_LE => {
-                // Tune Bridge's alsa_format_and_rate divides sample_rate by 16 for DsdU16le!
                 let bit_rate = alsa_rate as u64 * 16;
                 let mult = dsd_multiplier_from_bit_rate(bit_rate)?;
                 Some(Self {
                     alsa_format,
-                    wire_format: AudioFormat::DsdU16le,
-                    wire_sample_rate: bit_rate as u32,
+                    wire_format: AudioFormat::DsdU32le,
+                    wire_sample_rate: (bit_rate / 32) as u32,
                     channels,
                     bits_per_sample: 1,
                     dsd_rate: Some(mult),
                     alsa_bytes_per_sample: 2,
-                    wire_bytes_per_sample: 2,
+                    wire_bytes_per_sample: 4,
+                    alsa_frames_per_wire_frame: 2,
                 })
             }
             SND_PCM_FORMAT_DSD_U8 => {
-                // ALSA DSD_U8 rate is byte rate (bit_rate / 8 = 352800 for DSD64);
-                // Tune Bridge's alsa_format_and_rate expects full bit_rate (2_822_400) for DsdU8.
                 let bit_rate = alsa_rate as u64 * 8;
                 let mult = dsd_multiplier_from_bit_rate(bit_rate)?;
                 Some(Self {
                     alsa_format,
-                    wire_format: AudioFormat::DsdU8,
-                    wire_sample_rate: bit_rate as u32,
+                    wire_format: AudioFormat::DsdU32le,
+                    wire_sample_rate: (bit_rate / 32) as u32,
                     channels,
                     bits_per_sample: 1,
                     dsd_rate: Some(mult),
                     alsa_bytes_per_sample: 1,
-                    wire_bytes_per_sample: 1,
+                    wire_bytes_per_sample: 4,
+                    alsa_frames_per_wire_frame: 4,
                 })
             }
             _ => None,
@@ -142,6 +154,12 @@ impl NegotiatedStreamSpec {
     #[inline]
     pub fn alsa_frame_bytes(self) -> usize {
         self.alsa_bytes_per_sample * self.channels as usize
+    }
+
+    /// Minimum ALSA byte quantum required to produce one complete wire frame.
+    #[inline]
+    pub fn alsa_convert_quantum_bytes(self) -> usize {
+        self.alsa_frame_bytes() * self.alsa_frames_per_wire_frame.max(1)
     }
 
     #[inline]
@@ -157,10 +175,16 @@ impl NegotiatedStreamSpec {
     }
 
     /// Convert interleaved ALSA frames into OAAT wire payload bytes.
-    pub fn convert_alsa_to_wire(self, alsa_bytes: &[u8], out: &mut Vec<u8>) {
-        let afb = self.alsa_frame_bytes();
-        let usable = alsa_bytes.len() - (alsa_bytes.len() % afb);
+    /// Returns the number of input bytes consumed from `alsa_bytes` (always a multiple of
+    /// [`Self::alsa_convert_quantum_bytes`]).
+    pub fn convert_alsa_to_wire(self, alsa_bytes: &[u8], out: &mut Vec<u8>) -> usize {
+        let quantum = self.alsa_convert_quantum_bytes().max(1);
+        let usable = alsa_bytes.len() - (alsa_bytes.len() % quantum);
+        if usable == 0 {
+            return 0;
+        }
         let src = &alsa_bytes[..usable];
+        let ch = self.channels as usize;
 
         match self.alsa_format {
             SND_PCM_FORMAT_S24_LE => {
@@ -179,24 +203,64 @@ impl NegotiatedStreamSpec {
                 }
             }
             SND_PCM_FORMAT_DSD_U16_BE => {
+                // Pack 2 consecutive ALSA DSD_U16_BE frames ([b0, b1] then [b2, b3] per channel)
+                // into one DsdU32le frame ([b3, b2, b1, b0] per channel).
                 out.reserve(usable);
-                for word in src.chunks_exact(2) {
-                    out.extend_from_slice(&[word[1], word[0]]);
+                let stride = 2 * ch;
+                for pair in src.chunks_exact(quantum) {
+                    for c in 0..ch {
+                        let b0 = pair[2 * c];
+                        let b1 = pair[2 * c + 1];
+                        let b2 = pair[stride + 2 * c];
+                        let b3 = pair[stride + 2 * c + 1];
+                        out.extend_from_slice(&[b3, b2, b1, b0]);
+                    }
+                }
+            }
+            SND_PCM_FORMAT_DSD_U16_LE => {
+                // Pack 2 consecutive ALSA DSD_U16_LE frames ([b1, b0] then [b3, b2] per channel)
+                // into one DsdU32le frame ([b3, b2, b1, b0] per channel).
+                out.reserve(usable);
+                let stride = 2 * ch;
+                for pair in src.chunks_exact(quantum) {
+                    for c in 0..ch {
+                        let b1 = pair[2 * c];
+                        let b0 = pair[2 * c + 1];
+                        let b3 = pair[stride + 2 * c];
+                        let b2 = pair[stride + 2 * c + 1];
+                        out.extend_from_slice(&[b3, b2, b1, b0]);
+                    }
+                }
+            }
+            SND_PCM_FORMAT_DSD_U8 => {
+                // Pack 4 consecutive ALSA DSD_U8 frames (b0, b1, b2, b3 per channel, MSB-first)
+                // into one DsdU32le frame ([b3, b2, b1, b0] per channel).
+                out.reserve(usable);
+                for quad in src.chunks_exact(quantum) {
+                    for c in 0..ch {
+                        let b0 = quad[c];
+                        let b1 = quad[ch + c];
+                        let b2 = quad[2 * ch + c];
+                        let b3 = quad[3 * ch + c];
+                        out.extend_from_slice(&[b3, b2, b1, b0]);
+                    }
                 }
             }
             _ => {
                 out.extend_from_slice(src);
             }
         }
+        usable
     }
 }
 
 pub fn dsd_multiplier_from_bit_rate(bit_rate: u64) -> Option<u16> {
+    // Upstream tune-bridge probes and negotiates 44.1 kHz-base DSD rates (DSD64..DSD512).
     match bit_rate {
-        2_822_400 | 3_072_000 => Some(64),
-        5_644_800 | 6_144_000 => Some(128),
-        11_289_600 | 12_288_000 => Some(256),
-        22_579_200 | 24_576_000 => Some(512),
+        2_822_400 => Some(64),
+        5_644_800 => Some(128),
+        11_289_600 => Some(256),
+        22_579_200 => Some(512),
         _ => None,
     }
 }
@@ -241,6 +305,42 @@ mod tests {
         let mut wire = Vec::new();
         spec.convert_alsa_to_wire(&alsa_in, &mut wire);
         assert_eq!(wire, vec![0x04, 0x03, 0x02, 0x01, 0xA4, 0xA3, 0xA2, 0xA1]);
+    }
+
+    #[test]
+    fn test_dsd_u8_and_u16_repack_to_dsd_u32le() {
+        // DSD64 in DSD_U8 uses ALSA byte-rate 352,800 Hz -> wire DsdU32le @ 88,200 Hz
+        let spec8 = NegotiatedStreamSpec::from_alsa(SND_PCM_FORMAT_DSD_U8, 352_800, 2).unwrap();
+        assert_eq!(spec8.wire_format, AudioFormat::DsdU32le);
+        assert_eq!(spec8.wire_sample_rate, 88_200);
+        assert_eq!(spec8.dsd_rate, Some(64));
+        assert_eq!(spec8.alsa_convert_quantum_bytes(), 8);
+
+        // 4 stereo DSD_U8 frames: L=[0x10,0x20,0x30,0x40], R=[0xA0,0xB0,0xC0,0xD0] + 1 trailing incomplete frame
+        let alsa_u8 = [0x10, 0xA0, 0x20, 0xB0, 0x30, 0xC0, 0x40, 0xD0, 0xFF, 0xEE];
+        let mut wire8 = Vec::new();
+        let used8 = spec8.convert_alsa_to_wire(&alsa_u8, &mut wire8);
+        assert_eq!(used8, 8);
+        // Tune Bridge swaps DsdU32le [b3,b2,b1,b0] back to DSD_U32_BE [b0,b1,b2,b3]
+        assert_eq!(wire8, vec![0x40, 0x30, 0x20, 0x10, 0xD0, 0xC0, 0xB0, 0xA0]);
+
+        // DSD64 in DSD_U16_BE uses ALSA rate 176,400 Hz -> wire DsdU32le @ 88,200 Hz
+        let spec16 =
+            NegotiatedStreamSpec::from_alsa(SND_PCM_FORMAT_DSD_U16_BE, 176_400, 2).unwrap();
+        assert_eq!(spec16.wire_format, AudioFormat::DsdU32le);
+        assert_eq!(spec16.wire_sample_rate, 88_200);
+        let alsa_u16_be = [0x10, 0x20, 0xA0, 0xB0, 0x30, 0x40, 0xC0, 0xD0];
+        let mut wire16 = Vec::new();
+        assert_eq!(spec16.convert_alsa_to_wire(&alsa_u16_be, &mut wire16), 8);
+        assert_eq!(wire16, vec![0x40, 0x30, 0x20, 0x10, 0xD0, 0xC0, 0xB0, 0xA0]);
+
+        // DSD64 in DSD_U16_LE ([b1, b0] per 16-bit LE word)
+        let spec16le =
+            NegotiatedStreamSpec::from_alsa(SND_PCM_FORMAT_DSD_U16_LE, 176_400, 2).unwrap();
+        let alsa_u16_le = [0x20, 0x10, 0xB0, 0xA0, 0x40, 0x30, 0xD0, 0xC0];
+        let mut wire16le = Vec::new();
+        assert_eq!(spec16le.convert_alsa_to_wire(&alsa_u16_le, &mut wire16le), 8);
+        assert_eq!(wire16le, vec![0x40, 0x30, 0x20, 0x10, 0xD0, 0xC0, 0xB0, 0xA0]);
     }
 
     #[test]

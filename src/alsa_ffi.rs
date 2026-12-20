@@ -176,8 +176,12 @@ struct RealAlsa {
         unsafe extern "C" fn(*mut snd_pcm_t, *mut snd_pcm_hw_params_t) -> c_int,
     snd_pcm_hw_params_test_rate:
         unsafe extern "C" fn(*mut snd_pcm_t, *mut snd_pcm_hw_params_t, c_uint, c_int) -> c_int,
+    snd_pcm_hw_params_test_format:
+        unsafe extern "C" fn(*mut snd_pcm_t, *mut snd_pcm_hw_params_t, snd_pcm_format_t) -> c_int,
     snd_pcm_hw_params_get_format:
         unsafe extern "C" fn(*const snd_pcm_hw_params_t, *mut snd_pcm_format_t) -> c_int,
+    snd_pcm_hw_params_get_rate:
+        unsafe extern "C" fn(*const snd_pcm_hw_params_t, *mut c_uint, *mut c_int) -> c_int,
 
     snd_pcm_ioplug_create:
         unsafe extern "C" fn(*mut snd_pcm_ioplug_t, *const c_char, snd_pcm_stream_t, c_int) -> c_int,
@@ -256,7 +260,9 @@ fn real_alsa() -> &'static RealAlsa {
             snd_pcm_info: sym!("snd_pcm_info"),
             snd_pcm_hw_params_any: sym!("snd_pcm_hw_params_any"),
             snd_pcm_hw_params_test_rate: sym!("snd_pcm_hw_params_test_rate"),
+            snd_pcm_hw_params_test_format: sym!("snd_pcm_hw_params_test_format"),
             snd_pcm_hw_params_get_format: sym!("snd_pcm_hw_params_get_format"),
+            snd_pcm_hw_params_get_rate: sym!("snd_pcm_hw_params_get_rate"),
             snd_pcm_ioplug_create: sym!("snd_pcm_ioplug_create"),
             snd_pcm_ioplug_delete: sym!("snd_pcm_ioplug_delete"),
             snd_pcm_ioplug_set_param_list: sym!("snd_pcm_ioplug_set_param_list"),
@@ -342,25 +348,39 @@ struct IoplugContext {
     running: bool,
     draining: bool,
     written_frames: u64,
-    base_played_frames: u64,
+    played_frames_f64: f64,
     clock_anchor_ns: u64,
 }
 
 impl IoplugContext {
+    /// Sub-sample f64 hardware pointer progression with gentle proportional crystal-drift trim
+    /// (+/- 0.15%) driven by OAAT `StreamStats.buffer_frames`, preventing multi-hour buffer
+    /// exhaustion or overrun when host CLOCK_MONOTONIC and remote DAC crystal differ slightly.
     fn current_played_frames(&mut self, now_ns: u64) -> u64 {
         if !self.running || self.io.rate == 0 {
-            return self.base_played_frames;
+            return self.played_frames_f64.floor() as u64;
         }
         let elapsed_ns = now_ns.saturating_sub(self.clock_anchor_ns);
-        let delta = ((elapsed_ns as u128 * self.io.rate as u128) / 1_000_000_000u128) as u64;
-        let raw = self.base_played_frames + delta;
-        if raw >= self.written_frames {
-            self.base_played_frames = self.written_frames;
-            self.clock_anchor_ns = now_ns;
-            self.written_frames
-        } else {
-            raw
+        if elapsed_ns == 0 {
+            return self.played_frames_f64.floor() as u64;
         }
+        self.clock_anchor_ns = now_ns;
+
+        let target_buf_s = self.play_delay_ms as f64 / 1000.0;
+        let trim = if let Some(buf_s) = self.stream.telemetry_buffer_seconds(self.io.rate) {
+            let err_s = target_buf_s - buf_s;
+            (err_s * 0.015).clamp(-0.0015, 0.0015)
+        } else {
+            0.0
+        };
+        let eff_rate = self.io.rate as f64 * (1.0 + trim);
+        let delta_f = (elapsed_ns as f64 * eff_rate) / 1_000_000_000.0;
+        self.played_frames_f64 += delta_f;
+        let max_f = self.written_frames as f64;
+        if self.played_frames_f64 >= max_f {
+            self.played_frames_f64 = max_f;
+        }
+        self.played_frames_f64.floor() as u64
     }
 
     fn arm_timer(&self, interval_ns: u64) {
@@ -435,7 +455,7 @@ fn create_oaat_ioplug_pcm(
         running: false,
         draining: false,
         written_frames: 0,
-        base_played_frames: 0,
+        played_frames_f64: 0.0,
         clock_anchor_ns: 0,
     });
 
@@ -636,7 +656,7 @@ unsafe extern "C" fn ioplug_prepare(io: *mut snd_pcm_ioplug_t) -> c_int {
         ctx.running = false;
         ctx.draining = false;
         ctx.written_frames = 0;
-        ctx.base_played_frames = 0;
+        ctx.played_frames_f64 = 0.0;
         ctx.clock_anchor_ns = oaat_core::time::now_ns();
 
         let rate = ((*io).rate as u64).max(44_100);
@@ -662,8 +682,9 @@ unsafe extern "C" fn ioplug_stop(io: *mut snd_pcm_ioplug_t) -> c_int {
     catch_unwind(|| unsafe {
         let ctx = &mut *((*io).private_data as *mut IoplugContext);
         let now = oaat_core::time::now_ns();
-        ctx.base_played_frames = ctx.current_played_frames(now);
+        let _ = ctx.current_played_frames(now);
         ctx.running = false;
+        ctx.disarm_timer();
         if !ctx.draining {
             ctx.stream.stop(false);
         }
@@ -685,8 +706,9 @@ unsafe extern "C" fn ioplug_drain(io: *mut snd_pcm_ioplug_t) -> c_int {
                 std::thread::sleep(Duration::from_millis(wait_ms));
             }
         }
-        ctx.base_played_frames = ctx.written_frames;
+        ctx.played_frames_f64 = ctx.written_frames as f64;
         ctx.running = false;
+        ctx.disarm_timer();
         ctx.stream.stop(true);
         ctx.draining = false;
         0
@@ -699,12 +721,16 @@ unsafe extern "C" fn ioplug_pause(io: *mut snd_pcm_ioplug_t, enable: c_int) -> c
         let ctx = &mut *((*io).private_data as *mut IoplugContext);
         let now = oaat_core::time::now_ns();
         if enable != 0 {
-            ctx.base_played_frames = ctx.current_played_frames(now);
+            let _ = ctx.current_played_frames(now);
             ctx.running = false;
+            ctx.disarm_timer();
             ctx.stream.pause(true);
         } else {
             ctx.clock_anchor_ns = now;
             ctx.running = true;
+            let rate = ((*io).rate as u64).max(44_100);
+            let period = ((*io).period_size as u64).max(256);
+            ctx.arm_timer((period * 1_000_000_000) / (rate * 2));
             ctx.stream.pause(false);
         }
         0
@@ -1232,8 +1258,49 @@ pub unsafe extern "C" fn snd_pcm_hw_params_test_rate(
                 } else if val > meta.card.pcm_max_rate {
                     return -libc::EINVAL;
                 }
+            } else if val > meta.card.pcm_max_rate {
+                // No single format pinned yet (e.g. Roon RAATServer PCM probing after
+                // snd_pcm_hw_params_any + snd_pcm_hw_params_test_format; DSD probing calls
+                // snd_pcm_hw_params_set_format first): cap PCM rates at pcm_max_rate.
+                return -libc::EINVAL;
             }
         }
     }
     unsafe { (alsa.snd_pcm_hw_params_test_rate)(pcm, params, val, dir) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snd_pcm_hw_params_test_format(
+    pcm: *mut snd_pcm_t,
+    params: *mut snd_pcm_hw_params_t,
+    fmt: snd_pcm_format_t,
+) -> c_int {
+    let alsa = real_alsa();
+    if !pcm.is_null() && !params.is_null() {
+        let meta_opt = open_pcms().lock().unwrap().get(&(pcm as usize)).cloned();
+        if let Some(meta) = meta_opt {
+            let mut rate: c_uint = 0;
+            let mut dir: c_int = 0;
+            if unsafe { (alsa.snd_pcm_hw_params_get_rate)(params, &mut rate, &mut dir) } == 0
+                && rate > 0
+            {
+                if fmt == SND_PCM_FORMAT_DSD_U32_BE || fmt == SND_PCM_FORMAT_DSD_U32_LE {
+                    let req_dsd = match rate {
+                        88_200 => Some(64u16),
+                        176_400 => Some(128u16),
+                        352_800 => Some(256u16),
+                        705_600 => Some(512u16),
+                        _ => None,
+                    };
+                    match (req_dsd, meta.card.dsd_max_rate) {
+                        (Some(r), Some(max_d)) if r <= max_d => {}
+                        _ => return -libc::EINVAL,
+                    }
+                } else if rate > meta.card.pcm_max_rate {
+                    return -libc::EINVAL;
+                }
+            }
+        }
+    }
+    unsafe { (alsa.snd_pcm_hw_params_test_format)(pcm, params, fmt) }
 }

@@ -763,14 +763,19 @@ unsafe extern "C" fn ioplug_delay(
     delayp: *mut snd_pcm_sframes_t,
 ) -> c_int {
     catch_unwind(|| unsafe {
-        let ctx = &mut *((*io).private_data as *mut IoplugContext);
-        let played = ctx.current_played_frames(oaat_core::time::now_ns());
-        let local_buffered = ctx.written_frames.saturating_sub(played) as snd_pcm_sframes_t;
-        let net_frames =
-            ((ctx.play_delay_ms * (*io).rate as u64) / 1000) as snd_pcm_sframes_t;
-        if !delayp.is_null() {
-            *delayp = local_buffered + net_frames;
+        if delayp.is_null() {
+            return -libc::EINVAL;
         }
+        let ctx = &mut *((*io).private_data as *mut IoplugContext);
+        if ctx.stream.is_aborted() {
+            return -libc::EIO;
+        }
+        let played = ctx.current_played_frames(oaat_core::time::now_ns());
+        // Report only the local ALSA ring buffer occupancy (0..buffer_size), matching standard
+        // ALSA `hw:` card semantics so Roon RAATServer does not inflate `min_offset` and clip
+        // ~250-300 ms of initial audio when resuming from Pause.
+        let local_buffered = ctx.written_frames.saturating_sub(played) as snd_pcm_sframes_t;
+        *delayp = local_buffered;
         0
     })
     .unwrap_or(0)

@@ -16,8 +16,14 @@ static LOG_INIT: OnceLock<()> = OnceLock::new();
 pub fn init_logging() {
     LOG_INIT.get_or_init(|| {
         let cfg = DriverConfig::load();
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "oaat_alsa_driver=info,asound_module_pcm_oaat=info,oaat=warn".into());
+        let default_spec = match cfg.log_level.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(lvl) if lvl.contains('=') => lvl.to_string(),
+            Some(lvl) => format!("oaat_alsa_driver={lvl},asound_module_pcm_oaat={lvl},oaat=warn"),
+            None => "oaat_alsa_driver=info,asound_module_pcm_oaat=info,oaat=warn".to_string(),
+        };
+        let filter = tracing_subscriber::EnvFilter::try_from_env("OAAT_DRIVER_LOG_LEVEL")
+            .or_else(|_| tracing_subscriber::EnvFilter::try_from_default_env())
+            .unwrap_or_else(|_| default_spec.into());
 
         if let Some(ref log_path) = cfg.log_file
             && let Ok(file) = OpenOptions::new().create(true).append(true).open(log_path)

@@ -13,8 +13,8 @@ use crate::convert::{
     NegotiatedStreamSpec, SND_PCM_FORMAT_DSD_U32_BE, SND_PCM_FORMAT_DSD_U32_LE,
     SND_PCM_FORMAT_S16_LE, SND_PCM_FORMAT_S24_3LE, SND_PCM_FORMAT_S24_LE, SND_PCM_FORMAT_S32_LE,
 };
-use crate::registry::{VirtualOaatCard, registry};
-use crate::sender::{OaatStreamHandle, shared_runtime};
+use crate::registry::{MAX_VIRTUAL_CARDS, VIRTUAL_CARD_BASE, VirtualOaatCard, registry};
+use crate::sender::{OaatStreamHandle, probe_endpoint_capabilities, shared_runtime};
 
 // ---- ALSA C ABI types & constants (verified against S26 alsa-lib 1.2.x headers) ----
 
@@ -353,9 +353,13 @@ struct IoplugContext {
 }
 
 impl IoplugContext {
-    /// Sub-sample f64 hardware pointer progression with gentle proportional crystal-drift trim
-    /// (+/- 0.15%) driven by OAAT `StreamStats.buffer_frames`, preventing multi-hour buffer
-    /// exhaustion or overrun when host CLOCK_MONOTONIC and remote DAC crystal differ slightly.
+    /// Sub-sample f64 hardware pointer progression locked directly to `oaat_core::time::now_ns()`
+    /// (the exact monotonic clock domain shared with `ClockResponder` and packet `pts_ns`).
+    ///
+    /// Note: Do NOT trim rate based on `StreamStats.buffer_frames` — Linux `tune-bridge`
+    /// (`AlsaDirectOutput`) hardcodes `buffer_frames = 0`, which would falsely drive a permanent
+    /// +0.15% clock overdrive, while macOS/Windows `CpalOutput` already runs an endpoint-side
+    /// `PtsTracker` drift servo slaved to our controller clock.
     fn current_played_frames(&mut self, now_ns: u64) -> u64 {
         if !self.running || self.io.rate == 0 {
             return self.played_frames_f64.floor() as u64;
@@ -366,15 +370,7 @@ impl IoplugContext {
         }
         self.clock_anchor_ns = now_ns;
 
-        let target_buf_s = self.play_delay_ms as f64 / 1000.0;
-        let trim = if let Some(buf_s) = self.stream.telemetry_buffer_seconds(self.io.rate) {
-            let err_s = target_buf_s - buf_s;
-            (err_s * 0.015).clamp(-0.0015, 0.0015)
-        } else {
-            0.0
-        };
-        let eff_rate = self.io.rate as f64 * (1.0 + trim);
-        let delta_f = (elapsed_ns as f64 * eff_rate) / 1_000_000_000.0;
+        let delta_f = (elapsed_ns as f64 * self.io.rate as f64) / 1_000_000_000.0;
         self.played_frames_f64 += delta_f;
         let max_f = self.written_frames as f64;
         if self.played_frames_f64 >= max_f {
@@ -466,40 +462,42 @@ fn create_oaat_ioplug_pcm(
     ctx.io.poll_events = libc::POLLIN as c_uint;
     ctx.io.mmap_rw = 0;
     ctx.io.callback = &IOPLUG_CALLBACKS;
-    let ctx_ptr: *mut IoplugContext = &mut *ctx;
-    ctx.io.private_data = ctx_ptr as *mut c_void;
 
-    let rc =
-        unsafe { (alsa.snd_pcm_ioplug_create)(&mut ctx.io, ctx.c_name.as_ptr(), stream_dir, mode) };
-    if rc < 0 {
-        unsafe {
-            libc::close(timer_fd);
-        }
-        return rc;
-    }
-
-    if let Err(err_rc) = setup_ioplug_constraints(alsa, &mut ctx.io, &card) {
-        unsafe {
-            (alsa.snd_pcm_ioplug_delete)(&mut ctx.io);
-            libc::close(timer_fd);
-        }
-        return err_rc;
-    }
-
-    let pcm_ptr = ctx.io.pcm;
-    if card.card_num >= 0 {
-        registry().mark_stream_active(card.addr);
-        open_pcms()
-            .lock()
-            .unwrap()
-            .insert(pcm_ptr as usize, VirtualPcmMeta { card });
-    }
-
-    // Arm timer so even an immediate poll before prepare returns cleanly
-    ctx.arm_timer(2_000_000);
-
-    let _leaked = Box::into_raw(ctx);
+    // Transfer ownership to a raw pointer BEFORE `snd_pcm_ioplug_create` so if a subsequent
+    // step calls `snd_pcm_ioplug_delete` (which invokes `ioplug_close`), `ctx` and `timer_fd`
+    // are freed exactly once.
+    let raw_ctx = Box::into_raw(ctx);
     unsafe {
+        (*raw_ctx).io.private_data = raw_ctx as *mut c_void;
+        let rc = (alsa.snd_pcm_ioplug_create)(
+            &mut (*raw_ctx).io,
+            (*raw_ctx).c_name.as_ptr(),
+            stream_dir,
+            mode,
+        );
+        if rc < 0 {
+            libc::close((*raw_ctx).timer_fd);
+            drop(Box::from_raw(raw_ctx));
+            return rc;
+        }
+
+        if let Err(err_rc) = setup_ioplug_constraints(alsa, &mut (*raw_ctx).io, &(*raw_ctx).card) {
+            // `snd_pcm_ioplug_delete` invokes `ioplug_close`, freeing `raw_ctx` and closing `timer_fd`.
+            (alsa.snd_pcm_ioplug_delete)(&mut (*raw_ctx).io);
+            return err_rc;
+        }
+
+        let pcm_ptr = (*raw_ctx).io.pcm;
+        if card.card_num >= 0 {
+            registry().mark_stream_active(card.addr);
+            open_pcms()
+                .lock()
+                .unwrap()
+                .insert(pcm_ptr as usize, VirtualPcmMeta { card });
+        }
+
+        // Arm timer so even an immediate poll before prepare returns cleanly
+        (*raw_ctx).arm_timer(2_000_000);
         *pcmp = pcm_ptr;
     }
     0
@@ -697,11 +695,17 @@ unsafe extern "C" fn ioplug_drain(io: *mut snd_pcm_ioplug_t) -> c_int {
     catch_unwind(|| unsafe {
         let ctx = &mut *((*io).private_data as *mut IoplugContext);
         ctx.draining = true;
+        // 1. Transmit any remaining `< 1344`-byte tail frames in `wire_accum` over UDP immediately
+        //    BEFORE waiting for playback completion.
+        ctx.stream.drain_tail();
+
+        // 2. Wait for both locally queued frames AND the remote PTS play_delay_ms cushion to play out.
         let now = oaat_core::time::now_ns();
         let played = ctx.current_played_frames(now);
         let rem_frames = ctx.written_frames.saturating_sub(played);
-        if rem_frames > 0 && (*io).rate > 0 {
-            let wait_ms = ((rem_frames * 1000) / (*io).rate as u64).min(2000);
+        if ctx.written_frames > 0 && (*io).rate > 0 {
+            let local_ms = (rem_frames * 1000) / (*io).rate as u64;
+            let wait_ms = (local_ms + ctx.play_delay_ms).min(2500);
             if wait_ms > 0 {
                 std::thread::sleep(Duration::from_millis(wait_ms));
             }
@@ -741,6 +745,9 @@ unsafe extern "C" fn ioplug_pause(io: *mut snd_pcm_ioplug_t, enable: c_int) -> c
 unsafe extern "C" fn ioplug_pointer(io: *mut snd_pcm_ioplug_t) -> snd_pcm_sframes_t {
     catch_unwind(|| unsafe {
         let ctx = &mut *((*io).private_data as *mut IoplugContext);
+        if ctx.running && ctx.stream.is_aborted() {
+            return -libc::EIO as snd_pcm_sframes_t;
+        }
         let buf_size = (*io).buffer_size as u64;
         if buf_size == 0 {
             return 0;
@@ -780,6 +787,10 @@ unsafe extern "C" fn ioplug_poll_revents(
             return 0;
         }
         let ctx = &mut *((*io).private_data as *mut IoplugContext);
+        if ctx.stream.is_aborted() {
+            *revents = (libc::POLLERR | libc::POLLOUT) as c_ushort;
+            return 0;
+        }
         let played = ctx.current_played_frames(oaat_core::time::now_ns());
         let buffered = ctx.written_frames.saturating_sub(played);
         let buf_size = ((*io).buffer_size as u64).max(1);
@@ -812,6 +823,9 @@ unsafe extern "C" fn ioplug_transfer(
             return 0;
         }
         let ctx = &mut *((*io).private_data as *mut IoplugContext);
+        if ctx.stream.is_aborted() {
+            return -libc::EIO as snd_pcm_sframes_t;
+        }
         let Some(spec) = ctx.spec else {
             return -libc::EBADFD as snd_pcm_sframes_t;
         };
@@ -929,20 +943,41 @@ pub unsafe extern "C" fn _snd_pcm_oaat_open(
 
         let reg = registry();
         let card = if let Some(addr) = explicit_target {
-            VirtualOaatCard {
+            let mut c = VirtualOaatCard {
                 card_num: -1,
                 card_id: "OAATCLI".into(),
                 card_name: format!("OAAT ({addr})"),
                 long_name: format!("OAAT Direct ({addr})"),
                 addr,
+                endpoint_id: None,
+                mdns_fullname: None,
                 pcm_max_rate: 768_000,
                 pcm_max_bits: 32,
                 dsd_max_rate: Some(512),
                 channels_max: 2,
-                probed: true,
+                probed: false,
                 online: true,
                 consecutive_failures: 0,
+            };
+            let rt = shared_runtime();
+            let ctrl_cfg = rt.controller_config.clone();
+            if let Ok(Ok((ep_id, ep_name, caps))) = rt.rt.block_on(async move {
+                tokio::time::timeout(
+                    Duration::from_millis(500),
+                    probe_endpoint_capabilities(&ctrl_cfg, addr),
+                )
+                .await
+            }) {
+                c.apply_capabilities(&caps);
+                if !ep_id.trim().is_empty() {
+                    c.endpoint_id = Some(ep_id);
+                }
+                if !ep_name.trim().is_empty() {
+                    c.card_name = format!("{} (OAAT)", ep_name.trim());
+                }
+                c.probed = true;
             }
+            c
         } else {
             // Wait up to 2.5s on cold CLI start for mDNS discovery if no static target was configured
             let deadline = std::time::Instant::now() + Duration::from_millis(2500);
@@ -974,16 +1009,19 @@ pub unsafe extern "C" fn snd_card_next(rcard: *mut c_int) -> c_int {
     catch_unwind(|| unsafe {
         let cur = *rcard;
         let vcards = registry().list_online_cards();
+        let in_oaat_range =
+            (VIRTUAL_CARD_BASE..VIRTUAL_CARD_BASE + MAX_VIRTUAL_CARDS).contains(&cur);
 
-        if cur < crate::registry::VIRTUAL_CARD_BASE {
+        // Chain cleanly with real ALSA AND any upstream/downstream LD_PRELOAD shim (regardless of preload order)
+        if !in_oaat_range {
             let rc = (alsa.snd_card_next)(rcard);
             if rc < 0 {
                 return rc;
             }
-            if *rcard == -1 {
-                if let Some(first) = vcards.first() {
-                    *rcard = first.card_num;
-                }
+            if *rcard == -1
+                && let Some(first) = vcards.first()
+            {
+                *rcard = first.card_num;
             }
             return 0;
         }

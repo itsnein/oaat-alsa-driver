@@ -1,17 +1,17 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use oaat_controller::{ClockResponder, ConnectedEndpoint, ControllerConfig, EndpointResponse};
+use oaat_core::ChannelLayout;
 use oaat_core::fec::FecEncoder;
 use oaat_core::message::{
     EndpointCapabilities, FEATURE_ENDPOINT_RELEASE, FormatPropose, Message, Play, Stop,
-    TrackMetadata,
+    TrackMetadata, VolumeType,
 };
 use oaat_core::wire::{AUDIO_HEADER_SIZE, AudioPacketHeader, PacketFlags};
-use oaat_core::{ChannelLayout, DEFAULT_CLOCK_PORT};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
@@ -37,24 +37,31 @@ pub fn shared_runtime() -> Arc<SharedControllerRuntime> {
                 .build()
                 .expect("failed to build OAAT driver tokio runtime");
 
+            let desired_clock_port = driver_config.clock_port;
             let clock_port = rt.block_on(async {
                 match ClockResponder::spawn(
-                    (std::net::Ipv4Addr::UNSPECIFIED, DEFAULT_CLOCK_PORT).into(),
+                    (std::net::Ipv4Addr::UNSPECIFIED, desired_clock_port).into(),
                 )
                 .await
                 {
                     Ok((port, _h)) => port,
-                    Err(_) => match ClockResponder::spawn(
-                        (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
-                    )
-                    .await
-                    {
-                        Ok((port, _h)) => port,
-                        Err(e) => {
-                            warn!(error = %e, "failed to bind OAAT ClockResponder");
-                            0
+                    Err(_) if desired_clock_port != 0 => {
+                        match ClockResponder::spawn(
+                            (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+                        )
+                        .await
+                        {
+                            Ok((port, _h)) => port,
+                            Err(e) => {
+                                warn!(error = %e, "failed to bind OAAT ClockResponder");
+                                0
+                            }
                         }
-                    },
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "failed to bind OAAT ClockResponder");
+                        0
+                    }
                 }
             });
 
@@ -105,6 +112,9 @@ enum WorkerCommand {
         reply: oneshot::Sender<Result<(), String>>,
     },
     Audio(Vec<u8>),
+    DrainTail {
+        reply: oneshot::Sender<()>,
+    },
     Pause(bool),
     Stop {
         drain: bool,
@@ -120,6 +130,9 @@ pub struct OaatStreamTelemetry {
     pub underruns: AtomicU64,
     pub packets_lost: AtomicU64,
     pub packets_recovered: AtomicU64,
+    /// Set to `true` if the endpoint closes TCP mid-stream or sends `EndpointRelease` (RFC §7.3.1),
+    /// allowing ALSA `ioplug_transfer` / `ioplug_pointer` to return `-EIO` immediately.
+    pub aborted: AtomicBool,
 }
 
 impl OaatStreamTelemetry {
@@ -127,6 +140,7 @@ impl OaatStreamTelemetry {
         self.has_stats.store(false, Ordering::Relaxed);
         self.buffer_frames.store(0, Ordering::Relaxed);
         self.underruns.store(0, Ordering::Relaxed);
+        self.aborted.store(false, Ordering::Release);
     }
 }
 
@@ -160,13 +174,35 @@ impl OaatStreamHandle {
         Self { tx, rt, telemetry }
     }
 
-    /// Latest receiver buffer fill in seconds reported via OAAT TCP `StreamStats`.
+    /// True if the active OAAT stream lost its endpoint connection or received `EndpointRelease`.
+    pub fn is_aborted(&self) -> bool {
+        self.telemetry.aborted.load(Ordering::Acquire)
+    }
+
+    /// Latest non-zero receiver buffer fill in seconds reported via OAAT TCP `StreamStats`.
+    /// Note: Linux `tune-bridge` (`AlsaDirectOutput`) always reports `buffer_frames = 0`,
+    /// which returns `None` rather than falsely indicating an empty buffer.
     pub fn telemetry_buffer_seconds(&self, alsa_rate: u32) -> Option<f64> {
         if alsa_rate == 0 || !self.telemetry.has_stats.load(Ordering::Relaxed) {
             return None;
         }
         let frames = self.telemetry.buffer_frames.load(Ordering::Relaxed);
+        if frames == 0 {
+            return None;
+        }
         Some(frames as f64 / alsa_rate as f64)
+    }
+
+    fn send_control_nonblocking(&self, cmd: WorkerCommand) {
+        match self.tx.try_send(cmd) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Full(cmd)) => {
+                let tx = self.tx.clone();
+                self.rt.rt.spawn_blocking(move || {
+                    let _ = tx.send(cmd);
+                });
+            }
+        }
     }
 
     pub fn prepare(&self, spec: NegotiatedStreamSpec) -> Result<(), String> {
@@ -185,6 +221,9 @@ impl OaatStreamHandle {
     }
 
     pub fn push_audio(&self, alsa_bytes: &[u8]) -> Result<(), String> {
+        if self.is_aborted() {
+            return Err("OAAT endpoint disconnected or released".to_string());
+        }
         if alsa_bytes.is_empty() {
             return Ok(());
         }
@@ -193,14 +232,29 @@ impl OaatStreamHandle {
             .map_err(|_| "OAAT worker channel closed".to_string())
     }
 
+    /// Flush any remaining `< 1344`-byte tail frames to UDP immediately before `ioplug_drain` sleeps.
+    pub fn drain_tail(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(WorkerCommand::DrainTail { reply: reply_tx })
+            .is_ok()
+        {
+            let _ = self
+                .rt
+                .rt
+                .block_on(async { tokio::time::timeout(Duration::from_millis(1000), reply_rx).await });
+        }
+    }
+
     pub fn pause(&self, paused: bool) {
-        let _ = self.tx.try_send(WorkerCommand::Pause(paused));
+        self.send_control_nonblocking(WorkerCommand::Pause(paused));
     }
 
     pub fn stop(&self, drain: bool) {
         if !drain {
-            // Non-blocking fire-and-forget stop so ioplug_stop never blocks Roon's SCHED_FIFO thread
-            let _ = self.tx.try_send(WorkerCommand::Stop {
+            // Non-blocking stop so ioplug_stop never stalls Roon's SCHED_FIFO thread
+            self.send_control_nonblocking(WorkerCommand::Stop {
                 drain: false,
                 reply: None,
             });
@@ -236,8 +290,10 @@ struct ActiveOaatStream {
     sequence: u16,
     sample_offset: u64,
     start_pts_ns: Option<u64>,
+    alsa_rem: Vec<u8>,
     wire_accum: Vec<u8>,
     fec: Option<FecEncoder>,
+    tail_drained: bool,
 }
 
 async fn ensure_connected<'a>(
@@ -255,6 +311,23 @@ async fn ensure_connected<'a>(
         let mut ep = ConnectedEndpoint::connect(cfg, addr)
             .await
             .map_err(|e| format!("OAAT connect to {addr} failed: {e}"))?;
+
+        // Enlarge UDP TX socket buffer to 2 MB so high-rate 768kHz / DSD512 pre-fill bursts never drop on TX
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let sndbuf: libc::c_int = 2 * 1024 * 1024;
+            unsafe {
+                libc::setsockopt(
+                    ep.audio_socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    &sndbuf as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+
         // Quick 3-sample clock sync bootstrap (~60ms instead of 1000ms so Roon starts snappily)
         for seq in 0..3u16 {
             let _ = tokio::time::timeout(Duration::from_millis(150), ep.clock_sync_once(seq)).await;
@@ -269,6 +342,7 @@ async fn ensure_connected<'a>(
 
 async fn housekeep_endpoint(
     ep_slot: &mut Option<ConnectedEndpoint>,
+    active: &mut Option<ActiveOaatStream>,
     last_clock_ping: &mut std::time::Instant,
     clock_seq: &mut u16,
     telemetry: &OaatStreamTelemetry,
@@ -276,39 +350,53 @@ async fn housekeep_endpoint(
     let Some(ep) = ep_slot.as_mut() else {
         return;
     };
+
+    if let Ok(rel) = ep.release_rx.try_recv() {
+        warn!(
+            stream_id = %rel.stream_id,
+            reason = ?rel.reason,
+            "OAAT endpoint released audio output — aborting active stream"
+        );
+        if active.take().is_some() {
+            telemetry.aborted.store(true, Ordering::Release);
+        }
+    }
+
     if !ep.is_reader_alive() {
+        *ep_slot = None;
+        if active.take().is_some() {
+            warn!("OAAT endpoint TCP control connection closed mid-stream — aborting active stream");
+            telemetry.aborted.store(true, Ordering::Release);
+        }
         return;
     }
 
     // 1. Drain all pending TCP messages (especially periodic StreamStats) so the controller's
     //    response channel never fills up over multi-hour playback sessions.
     while let Ok(resp) = ep.response_rx.try_recv() {
-        match resp {
-            EndpointResponse::StreamStats(stats) => {
-                let new_u = stats.underruns as u64;
-                let prev_u = telemetry.underruns.swap(new_u, Ordering::Relaxed);
-                telemetry
-                    .buffer_frames
-                    .store(stats.buffer_frames as u64, Ordering::Relaxed);
-                telemetry
-                    .packets_lost
-                    .store(stats.packets_lost as u64, Ordering::Relaxed);
-                telemetry
-                    .packets_recovered
-                    .store(stats.packets_recovered as u64, Ordering::Relaxed);
-                telemetry.has_stats.store(true, Ordering::Relaxed);
-                if new_u > prev_u {
-                    warn!(
-                        stream_id = %stats.stream_id,
-                        underruns = stats.underruns,
-                        buffer_frames = stats.buffer_frames,
-                        lost = stats.packets_lost,
-                        recovered = stats.packets_recovered,
-                        "OAAT endpoint reported buffer underrun"
-                    );
-                }
+        if let EndpointResponse::StreamStats(stats) = resp {
+            let new_u = stats.underruns;
+            let prev_u = telemetry.underruns.swap(new_u, Ordering::Relaxed);
+            telemetry
+                .buffer_frames
+                .store(stats.buffer_frames, Ordering::Relaxed);
+            telemetry
+                .packets_lost
+                .store(stats.packets_lost, Ordering::Relaxed);
+            telemetry
+                .packets_recovered
+                .store(stats.packets_recovered, Ordering::Relaxed);
+            telemetry.has_stats.store(true, Ordering::Relaxed);
+            if new_u > prev_u {
+                warn!(
+                    stream_id = %stats.stream_id,
+                    underruns = stats.underruns,
+                    buffer_frames = stats.buffer_frames,
+                    lost = stats.packets_lost,
+                    recovered = stats.packets_recovered,
+                    "OAAT endpoint reported buffer underrun"
+                );
             }
-            _ => {}
         }
     }
 
@@ -338,7 +426,14 @@ async fn stream_worker_loop(
     let mut last_clock_ping = std::time::Instant::now();
 
     loop {
-        housekeep_endpoint(&mut ep_slot, &mut last_clock_ping, &mut clock_seq, &telemetry).await;
+        housekeep_endpoint(
+            &mut ep_slot,
+            &mut active,
+            &mut last_clock_ping,
+            &mut clock_seq,
+            &telemetry,
+        )
+        .await;
 
         let cmd = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(cmd) => cmd,
@@ -353,6 +448,7 @@ async fn stream_worker_loop(
                 if let Some(cur) = active.as_ref()
                     && cur.spec == spec
                     && cur.sample_offset == 0
+                    && !telemetry.aborted.load(Ordering::Acquire)
                     && ep_slot.as_ref().is_some_and(|e| e.is_reader_alive())
                 {
                     let _ = reply.send(Ok(()));
@@ -391,10 +487,42 @@ async fn stream_worker_loop(
                 let (Some(st), Some(ep)) = (active.as_mut(), ep_slot.as_mut()) else {
                     continue;
                 };
-                st.spec.convert_alsa_to_wire(&alsa_bytes, &mut st.wire_accum);
+                if let Ok(rel) = ep.release_rx.try_recv() {
+                    warn!(stream_id = %rel.stream_id, reason = ?rel.reason, "OAAT endpoint released output during audio write");
+                    active = None;
+                    telemetry.aborted.store(true, Ordering::Release);
+                    continue;
+                }
+                if !ep.is_reader_alive() {
+                    warn!(%target_addr, "OAAT endpoint disconnected during audio write");
+                    active = None;
+                    ep_slot = None;
+                    telemetry.aborted.store(true, Ordering::Release);
+                    continue;
+                }
+
+                if st.alsa_rem.is_empty() {
+                    let used = st.spec.convert_alsa_to_wire(&alsa_bytes, &mut st.wire_accum);
+                    if used < alsa_bytes.len() {
+                        st.alsa_rem.extend_from_slice(&alsa_bytes[used..]);
+                    }
+                } else {
+                    st.alsa_rem.extend_from_slice(&alsa_bytes);
+                    let used = st.spec.convert_alsa_to_wire(&st.alsa_rem, &mut st.wire_accum);
+                    if used > 0 {
+                        st.alsa_rem.drain(..used);
+                    }
+                }
 
                 let pkt_bytes = st.spec.frames_per_packet() * st.spec.wire_frame_bytes();
+                let mut burst_sent = 0usize;
                 while st.wire_accum.len() >= pkt_bytes {
+                    // Smooth back-to-back initial pre-fill microbursts (>4 full-MTU packets in one write)
+                    // so embedded Linux endpoints running tune-bridge (default ~212 KB UDP SO_RCVBUF)
+                    // never overflow their kernel UDP receive buffer on 768kHz / DSD512 track starts.
+                    if burst_sent > 0 && burst_sent.is_multiple_of(4) {
+                        std::thread::sleep(Duration::from_micros(35));
+                    }
                     let base_pts = *st.start_pts_ns.get_or_insert_with(|| {
                         oaat_core::time::now_ns() + rt.driver_config.play_delay_ms * 1_000_000
                     });
@@ -425,7 +553,16 @@ async fn stream_worker_loop(
                         warn!(error = %e, "OAAT UDP audio send failed");
                     }
                     st.sample_offset += frames;
+                    burst_sent += 1;
                 }
+            }
+            WorkerCommand::DrainTail { reply } => {
+                if let (Some(st), Some(ep)) = (active.as_mut(), ep_slot.as_mut())
+                    && ep.is_reader_alive()
+                {
+                    flush_tail_to_udp(ep, st).await;
+                }
+                let _ = reply.send(());
             }
             WorkerCommand::Pause(paused) => {
                 telemetry.has_stats.store(false, Ordering::Relaxed);
@@ -477,8 +614,9 @@ async fn negotiate_and_start(
 ) -> Result<ActiveOaatStream, String> {
     let ep = ensure_connected(ep_slot, &rt.controller_config, target_addr).await?;
 
-    // Drain any stale responses from previous streams
+    // Drain any stale responses or release notifications from previous streams
     while ep.response_rx.try_recv().is_ok() {}
+    while ep.release_rx.try_recv().is_ok() {}
 
     let stream_num = *next_stream_num;
     *next_stream_num = next_stream_num.wrapping_add(1).max(1);
@@ -538,8 +676,18 @@ async fn negotiate_and_start(
         }
     }
 
-    // Ensure unity volume (bit-perfect) on endpoint unless user changes endpoint mixer
-    let _ = ep.send_volume(100).await;
+    // Only enforce unity software volume when the endpoint uses software volume control (`VolumeType::Sw`).
+    // Never overwrite a hardware DAC mixer (`VolumeType::Hw`), which could jump a direct-to-power-amp setup to 100%.
+    if ep
+        .info
+        .capabilities
+        .volume
+        .as_ref()
+        .is_some_and(|v| matches!(v.vol_type, VolumeType::Sw))
+    {
+        let _ = ep.send_volume(100).await;
+    }
+
     let fmt_desc = match spec.dsd_rate {
         Some(mult) => format!("DSD{mult}"),
         None => format!("PCM {}/{}kHz", spec.bits_per_sample, spec.wire_sample_rate / 1000),
@@ -585,8 +733,10 @@ async fn negotiate_and_start(
         sequence: 0,
         sample_offset: 0,
         start_pts_ns: None,
+        alsa_rem: Vec::new(),
         wire_accum: Vec::with_capacity(4096),
         fec,
+        tail_drained: false,
     })
 }
 
@@ -664,13 +814,23 @@ async fn send_udp_audio_packet(
     Ok(())
 }
 
-async fn flush_and_stop_stream(
-    ep: &mut ConnectedEndpoint,
-    mut st: ActiveOaatStream,
-    drain: bool,
-) {
+async fn flush_tail_to_udp(ep: &ConnectedEndpoint, st: &mut ActiveOaatStream) {
+    if st.tail_drained {
+        return;
+    }
+    if !st.alsa_rem.is_empty() {
+        let quantum = st.spec.alsa_convert_quantum_bytes().max(1);
+        let rem = st.alsa_rem.len() % quantum;
+        if rem != 0 {
+            let silence = if st.spec.dsd_rate.is_some() { 0x69 } else { 0x00 };
+            st.alsa_rem.resize(st.alsa_rem.len() + (quantum - rem), silence);
+        }
+        st.spec.convert_alsa_to_wire(&st.alsa_rem, &mut st.wire_accum);
+        st.alsa_rem.clear();
+    }
+
     let wfb = st.spec.wire_frame_bytes();
-    if drain && st.wire_accum.len() >= wfb {
+    if st.wire_accum.len() >= wfb {
         let rem_len = st.wire_accum.len() - (st.wire_accum.len() % wfb);
         let chunk: Vec<u8> = st.wire_accum.drain(..rem_len).collect();
         let frames = (chunk.len() / wfb) as u64;
@@ -683,22 +843,66 @@ async fn flush_and_stop_stream(
         } else {
             PacketFlags::empty()
         };
+        // Avoid starting a brand-new multi-slot FEC group for a single final tail packet,
+        // which upstream FecReceiver::flush() would otherwise count as 3 missing/lost packets.
+        let starts_new_fec_group = st.fec.as_ref().is_some_and(|f| f.next_index() == 0);
+        if starts_new_fec_group {
+            let _ = send_udp_audio_packet(
+                ep,
+                st.stream_id_num,
+                st.spec.wire_format,
+                &mut st.sequence,
+                pts_ns,
+                st.sample_offset,
+                &chunk,
+                flags,
+                &mut None,
+            )
+            .await;
+        } else {
+            let _ = send_udp_audio_packet(
+                ep,
+                st.stream_id_num,
+                st.spec.wire_format,
+                &mut st.sequence,
+                pts_ns,
+                st.sample_offset,
+                &chunk,
+                flags,
+                &mut st.fec,
+            )
+            .await;
+        }
+        st.sample_offset += frames;
+    }
+
+    if st.sample_offset > 0 {
+        let base_pts = st.start_pts_ns.unwrap_or_else(oaat_core::time::now_ns);
+        let end_pts = base_pts + samples_to_ns(st.sample_offset, st.spec.wire_sample_rate);
         let _ = send_udp_audio_packet(
             ep,
             st.stream_id_num,
             st.spec.wire_format,
             &mut st.sequence,
-            pts_ns,
+            end_pts,
             st.sample_offset,
-            &chunk,
-            flags,
-            &mut st.fec,
+            &[],
+            PacketFlags::LAST_PACKET,
+            &mut None,
         )
         .await;
-        st.sample_offset += frames;
     }
+    st.tail_drained = true;
+}
 
-    if st.sample_offset > 0 {
+async fn flush_and_stop_stream(
+    ep: &mut ConnectedEndpoint,
+    mut st: ActiveOaatStream,
+    drain: bool,
+) {
+    if drain {
+        flush_tail_to_udp(ep, &mut st).await;
+    } else if !st.tail_drained && st.sample_offset > 0 {
         let base_pts = st.start_pts_ns.unwrap_or_else(oaat_core::time::now_ns);
         let end_pts = base_pts + samples_to_ns(st.sample_offset, st.spec.wire_sample_rate);
         let _ = send_udp_audio_packet(

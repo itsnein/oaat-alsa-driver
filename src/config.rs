@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_CONFIG_PATHS: &[&str] = &[
     "/etc/oaat-alsa-driver.toml",
     "/usr/local/etc/oaat-alsa-driver.toml",
+    "/musicapps/celmusper/etc/oaat_driver.toml",
+    "/musicapps/custom/oaat/oaat_driver.toml",
+    "/celmusper/etc.default/oaat_driver.toml",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

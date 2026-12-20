@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -112,27 +113,60 @@ enum WorkerCommand {
     Shutdown,
 }
 
+#[derive(Default)]
+pub struct OaatStreamTelemetry {
+    pub buffer_frames: AtomicU64,
+    pub has_stats: AtomicBool,
+    pub underruns: AtomicU64,
+    pub packets_lost: AtomicU64,
+    pub packets_recovered: AtomicU64,
+}
+
+impl OaatStreamTelemetry {
+    pub fn reset(&self) {
+        self.has_stats.store(false, Ordering::Relaxed);
+        self.buffer_frames.store(0, Ordering::Relaxed);
+        self.underruns.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Handle owned by an open ALSA `ioplug` PCM instance to drive one OAAT endpoint.
 pub struct OaatStreamHandle {
     tx: SyncSender<WorkerCommand>,
     rt: Arc<SharedControllerRuntime>,
+    telemetry: Arc<OaatStreamTelemetry>,
 }
 
 impl OaatStreamHandle {
     pub fn spawn(target_addr: SocketAddr, endpoint_name: String) -> Self {
         let rt = shared_runtime();
-        let (tx, rx) = mpsc::sync_channel::<WorkerCommand>(256);
+        let (tx, rx) = mpsc::sync_channel::<WorkerCommand>(512);
+        let telemetry = Arc::new(OaatStreamTelemetry::default());
         let rt_clone = rt.clone();
+        let tel_clone = telemetry.clone();
         std::thread::Builder::new()
             .name("oaat-stream".into())
             .spawn(move || {
-                rt_clone
-                    .rt
-                    .block_on(stream_worker_loop(rt_clone.clone(), target_addr, endpoint_name, rx));
+                rt_clone.rt.block_on(stream_worker_loop(
+                    rt_clone.clone(),
+                    target_addr,
+                    endpoint_name,
+                    rx,
+                    tel_clone,
+                ));
             })
             .expect("failed to spawn OAAT stream worker thread");
 
-        Self { tx, rt }
+        Self { tx, rt, telemetry }
+    }
+
+    /// Latest receiver buffer fill in seconds reported via OAAT TCP `StreamStats`.
+    pub fn telemetry_buffer_seconds(&self, alsa_rate: u32) -> Option<f64> {
+        if alsa_rate == 0 || !self.telemetry.has_stats.load(Ordering::Relaxed) {
+            return None;
+        }
+        let frames = self.telemetry.buffer_frames.load(Ordering::Relaxed);
+        Some(frames as f64 / alsa_rate as f64)
     }
 
     pub fn prepare(&self, spec: NegotiatedStreamSpec) -> Result<(), String> {
@@ -164,11 +198,19 @@ impl OaatStreamHandle {
     }
 
     pub fn stop(&self, drain: bool) {
+        if !drain {
+            // Non-blocking fire-and-forget stop so ioplug_stop never blocks Roon's SCHED_FIFO thread
+            let _ = self.tx.try_send(WorkerCommand::Stop {
+                drain: false,
+                reply: None,
+            });
+            return;
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
             .send(WorkerCommand::Stop {
-                drain,
+                drain: true,
                 reply: Some(reply_tx),
             })
             .is_ok()
@@ -225,11 +267,69 @@ async fn ensure_connected<'a>(
     Ok(slot.as_mut().unwrap())
 }
 
+async fn housekeep_endpoint(
+    ep_slot: &mut Option<ConnectedEndpoint>,
+    last_clock_ping: &mut std::time::Instant,
+    clock_seq: &mut u16,
+    telemetry: &OaatStreamTelemetry,
+) {
+    let Some(ep) = ep_slot.as_mut() else {
+        return;
+    };
+    if !ep.is_reader_alive() {
+        return;
+    }
+
+    // 1. Drain all pending TCP messages (especially periodic StreamStats) so the controller's
+    //    response channel never fills up over multi-hour playback sessions.
+    while let Ok(resp) = ep.response_rx.try_recv() {
+        match resp {
+            EndpointResponse::StreamStats(stats) => {
+                let new_u = stats.underruns as u64;
+                let prev_u = telemetry.underruns.swap(new_u, Ordering::Relaxed);
+                telemetry
+                    .buffer_frames
+                    .store(stats.buffer_frames as u64, Ordering::Relaxed);
+                telemetry
+                    .packets_lost
+                    .store(stats.packets_lost as u64, Ordering::Relaxed);
+                telemetry
+                    .packets_recovered
+                    .store(stats.packets_recovered as u64, Ordering::Relaxed);
+                telemetry.has_stats.store(true, Ordering::Relaxed);
+                if new_u > prev_u {
+                    warn!(
+                        stream_id = %stats.stream_id,
+                        underruns = stats.underruns,
+                        buffer_frames = stats.buffer_frames,
+                        lost = stats.packets_lost,
+                        recovered = stats.packets_recovered,
+                        "OAAT endpoint reported buffer underrun"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Keep clock sync refreshed every 2s BOTH during active playback and while idle.
+    if last_clock_ping.elapsed() >= Duration::from_secs(2) {
+        *last_clock_ping = std::time::Instant::now();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(40),
+            ep.clock_sync_once(*clock_seq),
+        )
+        .await;
+        *clock_seq = clock_seq.wrapping_add(1);
+    }
+}
+
 async fn stream_worker_loop(
     rt: Arc<SharedControllerRuntime>,
     target_addr: SocketAddr,
     endpoint_name: String,
     rx: Receiver<WorkerCommand>,
+    telemetry: Arc<OaatStreamTelemetry>,
 ) {
     let mut ep_slot: Option<ConnectedEndpoint> = None;
     let mut active: Option<ActiveOaatStream> = None;
@@ -238,25 +338,11 @@ async fn stream_worker_loop(
     let mut last_clock_ping = std::time::Instant::now();
 
     loop {
-        let cmd = match rx.recv_timeout(Duration::from_millis(500)) {
+        housekeep_endpoint(&mut ep_slot, &mut last_clock_ping, &mut clock_seq, &telemetry).await;
+
+        let cmd = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(cmd) => cmd,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Periodic steady-state clock sync while connected
-                if last_clock_ping.elapsed() >= Duration::from_secs(2) {
-                    last_clock_ping = std::time::Instant::now();
-                    if let Some(ep) = ep_slot.as_mut()
-                        && ep.is_reader_alive()
-                    {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(250),
-                            ep.clock_sync_once(clock_seq),
-                        )
-                        .await;
-                        clock_seq = clock_seq.wrapping_add(1);
-                    }
-                }
-                continue;
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
@@ -272,6 +358,8 @@ async fn stream_worker_loop(
                     let _ = reply.send(Ok(()));
                     continue;
                 }
+
+                telemetry.reset();
 
                 // Cleanly flush & stop any previous stream before negotiating new format
                 if let (Some(prev), Some(ep)) = (active.take(), ep_slot.as_mut()) {
@@ -340,15 +428,19 @@ async fn stream_worker_loop(
                 }
             }
             WorkerCommand::Pause(paused) => {
+                telemetry.has_stats.store(false, Ordering::Relaxed);
                 if let (Some(st), Some(ep)) = (active.as_mut(), ep_slot.as_mut()) {
                     let msg = if paused {
                         Message::Pause(oaat_core::message::Pause {
                             stream_id: st.stream_id_str.clone(),
                         })
                     } else {
-                        // Reset PTS anchor on resume
-                        st.start_pts_ns = None;
-                        st.sample_offset = 0;
+                        // Re-anchor start_pts_ns so monotonic sample_offset continues smoothly
+                        // without rewinding sample_offset to 0 or re-emitting FIRST_PACKET mid-stream.
+                        let target_pts =
+                            oaat_core::time::now_ns() + rt.driver_config.play_delay_ms * 1_000_000;
+                        let elapsed_pts = samples_to_ns(st.sample_offset, st.spec.wire_sample_rate);
+                        st.start_pts_ns = Some(target_pts.saturating_sub(elapsed_pts));
                         Message::Play(Play {
                             stream_id: st.stream_id_str.clone(),
                         })
@@ -357,6 +449,7 @@ async fn stream_worker_loop(
                 }
             }
             WorkerCommand::Stop { drain, reply } => {
+                telemetry.reset();
                 if let (Some(prev), Some(ep)) = (active.take(), ep_slot.as_mut()) {
                     flush_and_stop_stream(ep, prev, drain).await;
                 }

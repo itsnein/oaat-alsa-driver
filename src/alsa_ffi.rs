@@ -647,8 +647,17 @@ unsafe extern "C" fn ioplug_prepare(io: *mut snd_pcm_ioplug_t) -> c_int {
         ctx.spec = Some(spec);
 
         if let Err(e) = ctx.stream.prepare(spec) {
-            error!(error = %e, "ioplug_prepare: OAAT endpoint negotiation failed");
-            return -libc::EIO;
+            let msg = e.to_string();
+            let gone = msg.contains("Connection refused")
+                || msg.contains("os error 111")
+                || msg.contains("Connection reset")
+                || msg.contains("Host is unreachable")
+                || msg.contains("Network is unreachable");
+            error!(error = %msg, "ioplug_prepare: OAAT endpoint negotiation failed");
+            // Back off so ALSA callers cannot spin-loop thousands of TCP connects/sec
+            // while an endpoint is shutting down; return -ENODEV so Roon cleanly tears down.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            return if gone { -libc::ENODEV } else { -libc::EIO };
         }
 
         ctx.running = false;
@@ -829,7 +838,7 @@ unsafe extern "C" fn ioplug_transfer(
         }
         let ctx = &mut *((*io).private_data as *mut IoplugContext);
         if ctx.stream.is_aborted() {
-            return -libc::EIO as snd_pcm_sframes_t;
+            return -libc::ENODEV as snd_pcm_sframes_t;
         }
         let Some(spec) = ctx.spec else {
             return -libc::EBADFD as snd_pcm_sframes_t;
@@ -873,8 +882,17 @@ unsafe extern "C" fn ioplug_transfer(
         };
 
         if let Err(e) = res {
-            warn!(error = %e, "ioplug_transfer: push_audio failed");
-            return -libc::EIO as snd_pcm_sframes_t;
+            let msg = e.to_string();
+            let gone = ctx.stream.is_aborted()
+                || msg.contains("disconnected")
+                || msg.contains("Connection refused")
+                || msg.contains("Broken pipe");
+            warn!(error = %msg, "ioplug_transfer: push_audio failed");
+            return if gone {
+                -libc::ENODEV as snd_pcm_sframes_t
+            } else {
+                -libc::EIO as snd_pcm_sframes_t
+            };
         }
 
         ctx.written_frames += size as u64;

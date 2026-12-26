@@ -77,6 +77,7 @@ pub fn shared_runtime() -> Arc<SharedControllerRuntime> {
                 controller_name = %controller_config.controller_name,
                 clock_port,
                 fec_group_size = driver_config.fec_group_size,
+                max_pcm_bits = driver_config.max_pcm_bits,
                 play_delay_ms = driver_config.play_delay_ms,
                 "OAAT driver runtime initialized"
             );

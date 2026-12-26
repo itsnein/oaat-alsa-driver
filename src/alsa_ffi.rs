@@ -503,6 +503,27 @@ fn create_oaat_ioplug_pcm(
     0
 }
 
+fn advertised_alsa_formats(
+    endpoint_max_bits: u8,
+    config_max_bits: u8,
+    has_dsd: bool,
+) -> Vec<c_uint> {
+    let effective_max_bits = endpoint_max_bits.min(config_max_bits);
+    let mut formats = vec![SND_PCM_FORMAT_S16_LE as c_uint];
+    if effective_max_bits >= 24 {
+        formats.push(SND_PCM_FORMAT_S24_LE as c_uint);
+        formats.push(SND_PCM_FORMAT_S24_3LE as c_uint);
+    }
+    if effective_max_bits >= 32 {
+        formats.push(SND_PCM_FORMAT_S32_LE as c_uint);
+    }
+    if has_dsd {
+        formats.push(SND_PCM_FORMAT_DSD_U32_BE as c_uint);
+        formats.push(SND_PCM_FORMAT_DSD_U32_LE as c_uint);
+    }
+    formats
+}
+
 fn setup_ioplug_constraints(
     alsa: &RealAlsa,
     io: &mut snd_pcm_ioplug_t,
@@ -521,18 +542,9 @@ fn setup_ioplug_constraints(
         return Err(rc);
     }
 
-    let mut formats = vec![SND_PCM_FORMAT_S16_LE as c_uint];
-    if card.pcm_max_bits >= 24 {
-        formats.push(SND_PCM_FORMAT_S24_LE as c_uint);
-        formats.push(SND_PCM_FORMAT_S24_3LE as c_uint);
-    }
-    if card.pcm_max_bits >= 32 {
-        formats.push(SND_PCM_FORMAT_S32_LE as c_uint);
-    }
-    if card.dsd_max_rate.is_some() {
-        formats.push(SND_PCM_FORMAT_DSD_U32_BE as c_uint);
-        formats.push(SND_PCM_FORMAT_DSD_U32_LE as c_uint);
-    }
+    let config_max_bits = shared_runtime().driver_config.max_pcm_bits;
+    let formats =
+        advertised_alsa_formats(card.pcm_max_bits, config_max_bits, card.dsd_max_rate.is_some());
     let rc = unsafe {
         (alsa.snd_pcm_ioplug_set_param_list)(
             io,
@@ -1340,6 +1352,13 @@ pub unsafe extern "C" fn snd_pcm_hw_params_test_format(
     if !pcm.is_null() && !params.is_null() {
         let meta_opt = open_pcms().lock().unwrap().get(&(pcm as usize)).cloned();
         if let Some(meta) = meta_opt {
+            let effective_max_bits = meta
+                .card
+                .pcm_max_bits
+                .min(shared_runtime().driver_config.max_pcm_bits);
+            if fmt == SND_PCM_FORMAT_S32_LE && effective_max_bits < 32 {
+                return -libc::EINVAL;
+            }
             let mut rate: c_uint = 0;
             let mut dir: c_int = 0;
             if unsafe { (alsa.snd_pcm_hw_params_get_rate)(params, &mut rate, &mut dir) } == 0
@@ -1364,4 +1383,32 @@ pub unsafe extern "C" fn snd_pcm_hw_params_test_format(
         }
     }
     unsafe { (alsa.snd_pcm_hw_params_test_format)(pcm, params, fmt) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advertised_formats_respect_max_pcm_bits_and_dsd() {
+        let fmts_32 = advertised_alsa_formats(32, 32, true);
+        assert!(fmts_32.contains(&(SND_PCM_FORMAT_S32_LE as c_uint)));
+        assert!(fmts_32.contains(&(SND_PCM_FORMAT_S24_LE as c_uint)));
+        assert!(fmts_32.contains(&(SND_PCM_FORMAT_S24_3LE as c_uint)));
+        assert!(fmts_32.contains(&(SND_PCM_FORMAT_DSD_U32_BE as c_uint)));
+
+        // Capping max_pcm_bits=24 omits S32_LE while preserving S24/S24_3LE and Native DSD
+        let fmts_24 = advertised_alsa_formats(32, 24, true);
+        assert!(!fmts_24.contains(&(SND_PCM_FORMAT_S32_LE as c_uint)));
+        assert!(fmts_24.contains(&(SND_PCM_FORMAT_S16_LE as c_uint)));
+        assert!(fmts_24.contains(&(SND_PCM_FORMAT_S24_LE as c_uint)));
+        assert!(fmts_24.contains(&(SND_PCM_FORMAT_S24_3LE as c_uint)));
+        assert!(fmts_24.contains(&(SND_PCM_FORMAT_DSD_U32_BE as c_uint)));
+        assert!(fmts_24.contains(&(SND_PCM_FORMAT_DSD_U32_LE as c_uint)));
+
+        // Endpoint capped at 24-bit stays 24-bit even when config allows 32-bit
+        let fmts_ep24 = advertised_alsa_formats(24, 32, false);
+        assert!(!fmts_ep24.contains(&(SND_PCM_FORMAT_S32_LE as c_uint)));
+        assert!(!fmts_ep24.contains(&(SND_PCM_FORMAT_DSD_U32_BE as c_uint)));
+    }
 }

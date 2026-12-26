@@ -59,7 +59,7 @@ flowchart LR
 | `DSD_U32_BE` / `DSD_U32_LE` | `DSD_U32LE` | Native DSD64 – DSD512 (auto-advertised when endpoint has `--dsd` enabled) |
 
 - **MTU-safe packets:** `1344`-byte audio payloads (`1404` bytes on wire, divisible by every 16/24/32-bit and DSD stereo frame size) avoid IP fragmentation on standard `MTU 1500` Ethernet.
-- **Built-in XOR FEC:** Configurable `fec_group_size = 4` sends 1 parity packet per 4 data packets, automatically recovered by `tune-bridge`'s built-in `FecReceiver` on stray UDP drops.
+- **Optional XOR FEC & Max PCM Depth:** Defaults to `fec_group_size = 0` (`0%` overhead for wired Ethernet LAN; configurable to `16` [6.25%], `8` [12.5%], or `4` [25%, Wi-Fi]) and `max_pcm_bits = 32` (`24` caps PCM at packed 3-byte `PCM_S24LE` for `-25%` traffic while keeping Native DSD unaffected).
 
 ---
 
@@ -182,7 +182,8 @@ See [config/oaat-alsa-driver.toml.example](config/oaat-alsa-driver.toml.example)
 | `auto_discover` | `true` | Browse `_oaat._tcp.local.` via mDNS for automatic hot-plug |
 | `exclude_local` | `true` | Ignore OAAT endpoints bound to this host's own IPv4 addresses |
 | `play_delay_ms` | `250` | PTS lead time in milliseconds (`50..2000`) |
-| `fec_group_size` | `4` | XOR FEC parity every N packets (`0` = off, `2..16` = on) |
+| `fec_group_size` | `0` | XOR FEC parity every N packets (`0` = off [wired LAN], `16` = 6.25%, `8` = 12.5%, `4` = 25% [Wi-Fi]; env `OAAT_FEC_GROUP_SIZE`) |
+| `max_pcm_bits` | `32` | Max PCM bit depth advertised to ALSA (`32` = `S32_LE` default, `24` = packed 3-byte `PCM_S24LE` saving 25% traffic; env `OAAT_MAX_PCM_BITS`) |
 | `log_file` | *(none)* | Optional diagnostic log path (overridable via `OAAT_DRIVER_LOG`) |
 | `[[targets]]` | `[]` | Optional static endpoints (`name`, `addr = "IP:9740"`, optional `id`) |
 

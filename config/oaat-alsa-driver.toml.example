@@ -16,10 +16,17 @@ exclude_local = true
 # Lead time (ms) between sending packet 0 and its scheduled PTS on the endpoint (50..2000)
 play_delay_ms = 250
 
-# XOR Forward Error Correction group size:
-#   0     = disabled
-#   2..16 = send 1 parity packet per N data packets (recovers stray UDP drops)
-fec_group_size = 4
+# XOR Forward Error Correction group size (overridable via OAAT_FEC_GROUP_SIZE):
+#   0     = disabled (0% overhead — recommended for wired Ethernet LAN)
+#   16    = 6.25% overhead (1 parity packet per 16 data packets)
+#   8     = 12.5% overhead (1 parity packet per 8 data packets)
+#   4     = 25% overhead   (1 parity packet per 4 data packets — recommended for Wi-Fi)
+fec_group_size = 0
+
+# Maximum PCM bit depth advertised to ALSA / Roon (overridable via OAAT_MAX_PCM_BITS):
+#   32 = advertise S32_LE (default; preserves 32-bit / Roon DSP headroom)
+#   24 = cap PCM at 24-bit so hosts send packed 3-byte PCM_S24LE (-25% wire traffic; DSD unaffected)
+max_pcm_bits = 32
 
 # Optional diagnostic log file (comment out to log only to stderr)
 log_file = "/tmp/oaat-alsa-driver.log"
